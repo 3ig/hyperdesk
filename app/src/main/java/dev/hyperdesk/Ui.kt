@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -33,6 +34,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -135,7 +137,7 @@ fun Appear(origin: TransformOrigin = TransformOrigin(0.5f, 1f), content: @Compos
     ) { content() }
 }
 
-enum class Icon { Wifi, Bluetooth, Phone, Camera, Volume, Gear, Prev, Play, Next, Search, Globe, Equals }
+enum class Icon { Wifi, Bluetooth, Phone, Camera, Volume, Gear, Prev, Play, Next, Search, Globe, Equals, Usb, Chevron }
 
 /** Small line icons drawn in code, so they stay crisp at any density and need no assets. */
 @Composable
@@ -188,6 +190,18 @@ fun Glyph(icon: Icon, color: Color, size: Dp = 18.dp) = Canvas(Modifier.size(siz
         }
         Icon.Equals -> { line(0.2f, 0.38f, 0.8f, 0.38f); line(0.2f, 0.62f, 0.8f, 0.62f) }
         Icon.Search -> { drawCircle(color, w * 0.28f, Offset(w * 0.43f, h * 0.43f), style = st); line(0.64f, 0.64f, 0.88f, 0.88f) }
+        Icon.Usb -> {
+            line(0.5f, 0.14f, 0.5f, 0.82f)
+            drawPath(Path().apply { moveTo(w * 0.5f, h * 0.06f); lineTo(w * 0.38f, h * 0.22f); lineTo(w * 0.62f, h * 0.22f); close() }, color)
+            drawCircle(color, w * 0.1f, Offset(w * 0.5f, h * 0.84f))
+            line(0.5f, 0.62f, 0.24f, 0.46f); line(0.24f, 0.46f, 0.24f, 0.34f)
+            drawCircle(color, w * 0.07f, Offset(w * 0.24f, h * 0.32f))
+            line(0.5f, 0.54f, 0.76f, 0.4f); line(0.76f, 0.4f, 0.76f, 0.3f)
+            drawRect(color, Offset(w * 0.7f, h * 0.24f), Size(w * 0.12f, h * 0.12f))
+        }
+        Icon.Chevron -> {
+            line(0.22f, 0.36f, 0.5f, 0.66f); line(0.5f, 0.66f, 0.78f, 0.36f)
+        }
     }
 }
 
@@ -613,16 +627,30 @@ private fun NotifRow(desk: Desk, n: Notif, modifier: Modifier = Modifier, big: B
 fun QuickPanelContent(desk: Desk) {
     val ctx = LocalContext.current
     val audio = remember { ctx.getSystemService(AudioManager::class.java) }
-    val max = remember { audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
+    var max by remember { mutableStateOf(audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)) }
     var volume by remember { mutableStateOf(audio.getStreamVolume(AudioManager.STREAM_MUSIC) / max.toFloat()) }
+    var audioExpanded by remember { mutableStateOf(false) }
+    var usbRoutingOff by remember { mutableStateOf(Audio.usbRoutingDisabled(ctx)) }
     var wifi by remember { mutableStateOf<Boolean?>(null) }
     var bt by remember { mutableStateOf<Boolean?>(null) }
+    fun readVolume() {
+        val m = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        max = m
+        volume = audio.getStreamVolume(AudioManager.STREAM_MUSIC) / m.toFloat()
+    }
     LaunchedEffect(Unit) {
+        Audio.refresh(ctx)
+        usbRoutingOff = Audio.usbRoutingDisabled(ctx)
+        readVolume()
         ShellClient.request("sh", "settings get global wifi_on; settings get global bluetooth_on") { r ->
             val lines = r?.lines().orEmpty()
             wifi = lines.getOrNull(0)?.trim()?.let { it != "0" && it != "null" }
             bt = lines.getOrNull(1)?.trim()?.let { it != "0" && it != "null" }
         }
+    }
+    LaunchedEffect(Audio.active?.id) {
+        delay(120)
+        readVolume()
     }
     fun media(code: Int) {
         audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
@@ -667,20 +695,125 @@ fun QuickPanelContent(desk: Desk) {
                 }
             }
 
-            Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(C.field).padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Glyph(Icon.Volume, C.text, 18.dp)
-                Spacer(Modifier.width(12.dp))
-                Box(Modifier.weight(1f)) {
-                    Slider(volume) { v ->
-                        volume = v
-                        audio.setStreamVolume(AudioManager.STREAM_MUSIC, (v * max + 0.5f).toInt(), 0)
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(C.field)) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Glyph(Icon.Volume, C.text, 18.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Box(Modifier.weight(1f)) {
+                        Slider(volume) { v ->
+                            volume = v
+                            audio.setStreamVolume(AudioManager.STREAM_MUSIC, (v * max + 0.5f).toInt(), 0)
+                        }
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Label("${(volume * 100).toInt()}", 12.sp, C.dim, modifier = Modifier.width(24.dp), align = TextAlign.End)
+                }
+                Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x14FFFFFF)))
+                val outputs = Audio.outputs
+                val current = Audio.active
+                val chevronRot by animateFloatAsState(if (audioExpanded) 180f else 0f, tween(140), label = "chevron")
+                HoverBox(
+                    Modifier.fillMaxWidth().height(38.dp),
+                    radius = 10.dp,
+                    onClick = {
+                        audioExpanded = !audioExpanded
+                        if (audioExpanded) {
+                            Audio.refresh(ctx)
+                            usbRoutingOff = Audio.usbRoutingDisabled(ctx)
+                        }
+                    },
+                ) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Glyph(if (current?.isUsb == true) Icon.Usb else Icon.Volume, if (current?.isUsb == true) C.accent else C.dim, 14.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Label(
+                            current?.label ?: outputs.firstOrNull()?.label ?: "Sound output",
+                            12.sp, C.text, FontWeight.Medium, modifier = Modifier.weight(1f),
+                        )
+                        if (outputs.size > 1) {
+                            Label("${outputs.size}", 11.sp, C.dim)
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        Box(Modifier.graphicsLayer { rotationZ = chevronRot }) { Glyph(Icon.Chevron, C.dim, 14.dp) }
                     }
                 }
-                Spacer(Modifier.width(12.dp))
-                Label("${(volume * 100).toInt()}", 12.sp, C.dim, modifier = Modifier.width(24.dp), align = TextAlign.End)
+                if (audioExpanded) {
+                    Column(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(start = 8.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Label("Sound output", 11.sp, C.dim, FontWeight.Medium, Modifier.weight(1f))
+                            if (desk.helper && Audio.hasPreferred) {
+                                HoverBox(Modifier.height(24.dp), radius = 7.dp, onClick = { desk.resetAudio { readVolume() } }) {
+                                    Label("Auto", 11.sp, C.accent, FontWeight.Medium, modifier = Modifier.padding(horizontal = 8.dp))
+                                }
+                            }
+                        }
+                        Column(
+                            Modifier.fillMaxWidth().heightIn(max = 180.dp).verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            outputs.forEach { dev ->
+                                key(dev.id) {
+                                    HoverBox(
+                                        Modifier.fillMaxWidth().height(36.dp),
+                                        selected = dev.active,
+                                        radius = 9.dp,
+                                        onClick = { if (desk.helper && Audio.helperSupported) desk.selectAudio(dev) { readVolume() } },
+                                    ) {
+                                        Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            Box(
+                                                Modifier.size(7.dp).clip(RoundedCornerShape(4.dp))
+                                                    .background(if (dev.active) C.accent else Color.Transparent),
+                                            )
+                                            Spacer(Modifier.width(9.dp))
+                                            Label(
+                                                dev.label, 12.sp,
+                                                if (dev.active) C.text else C.dim,
+                                                if (dev.active) FontWeight.Medium else FontWeight.Normal,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            if (!dev.label.contains(dev.kind, ignoreCase = true)) {
+                                                Label(dev.kind, 11.sp, C.dim)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (usbRoutingOff) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Label("USB audio routing is off in Developer options (replug after turning on).", 11.sp, C.accent, maxLines = 2, modifier = Modifier.weight(1f))
+                                Spacer(Modifier.width(8.dp))
+                                HoverBox(Modifier.height(26.dp), radius = 7.dp, onClick = {
+                                    Audio.enableUsbRouting(ctx) { usbRoutingOff = Audio.usbRoutingDisabled(ctx) }
+                                }) {
+                                    Label("Turn on", 11.sp, C.text, FontWeight.Medium, modifier = Modifier.padding(horizontal = 8.dp))
+                                }
+                            }
+                        }
+                        if (Audio.unregisteredUsb.isNotEmpty()) {
+                            Label(
+                                "USB detected (${Audio.unregisteredUsb.joinToString()}), but Android did not register it as an audio output.",
+                                11.sp, C.dim, maxLines = 3, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        } else if (outputs.size <= 1 && !usbRoutingOff) {
+                            Label("No other audio outputs detected.", 11.sp, C.dim, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+                        }
+                        if (!desk.helper) {
+                            Label("Helper offline — cannot switch output.", 11.sp, C.accent, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+                        } else if (!Audio.helperSupported) {
+                            Label("Restart the window helper to switch output.", 11.sp, C.accent, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+                        }
+                    }
+                }
             }
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {

@@ -198,6 +198,9 @@ object ShellServer {
         "text" -> typeText(a[1].toInt(), a.drop(2).joinToString("\t"))
         "key" -> { key(a[1].toInt(), a[2].toInt(), a.getOrNull(3)?.toIntOrNull() ?: 0); "" }
         "shot" -> shot(a[1].toInt())
+        "audio_list" -> audioList()
+        "audio_set" -> audioSet(a[1].toInt())
+        "audio_clear" -> audioClear()
         "sh" -> sh(a.drop(1).joinToString(" "))
         else -> throw IllegalArgumentException("unknown command ${a[0]}")
     }
@@ -625,6 +628,140 @@ object ShellServer {
         }
         val current = wm.javaClass.getMethod("getBaseDisplayDensity", int).invoke(wm, displayId) as Int
         return "$native $current"
+    }
+
+    // ---- audio output routing (STRATEGY_MEDIA, requires shell's MODIFY_AUDIO_ROUTING) ----
+
+    private val MEDIA_OUTPUT_TYPES = setOf(
+        2,  // TYPE_BUILTIN_SPEAKER
+        3,  // TYPE_WIRED_HEADSET
+        4,  // TYPE_WIRED_HEADPHONES
+        5,  // TYPE_LINE_ANALOG
+        6,  // TYPE_LINE_DIGITAL
+        8,  // TYPE_BLUETOOTH_A2DP
+        9,  // TYPE_HDMI
+        10, // TYPE_HDMI_ARC
+        11, // TYPE_USB_DEVICE
+        12, // TYPE_USB_ACCESSORY
+        13, // TYPE_DOCK
+        19, // TYPE_AUX_LINE
+        22, // TYPE_USB_HEADSET
+        23, // TYPE_HEARING_AID
+        26, // TYPE_BLE_HEADSET
+        27, // TYPE_BLE_SPEAKER
+        29, // TYPE_HDMI_EARC
+        30, // TYPE_BLE_BROADCAST
+        31, // TYPE_DOCK_ANALOG
+    )
+
+    private val audioService: Any by lazy {
+        val b = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java).invoke(null, "audio") as IBinder
+        Class.forName("android.media.IAudioService\$Stub").getMethod("asInterface", IBinder::class.java).invoke(null, b)!!
+    }
+
+    private val mediaAttributes: android.media.AudioAttributes by lazy {
+        android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_MEDIA).build()
+    }
+
+    private val mediaStrategyId: Int by lazy {
+        try {
+            val list = android.media.AudioManager::class.java.getMethod("getAudioProductStrategies").invoke(null) as List<*>
+            val match = list.firstOrNull { s ->
+                s?.javaClass?.getMethod("supportsAudioAttributes", android.media.AudioAttributes::class.java)
+                    ?.invoke(s, mediaAttributes) == true
+            }
+            (match?.javaClass?.getMethod("getId")?.invoke(match) as? Int) ?: 0
+        } catch (_: Throwable) {
+            0
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun outputDevices(): List<android.media.AudioDeviceInfo> {
+        val all = android.media.AudioManager::class.java
+            .getMethod("getDevicesStatic", Int::class.javaPrimitiveType)
+            .invoke(null, android.media.AudioManager.GET_DEVICES_OUTPUTS) as Array<android.media.AudioDeviceInfo>
+        return all.filter { it.type in MEDIA_OUTPUT_TYPES }.distinctBy { d ->
+            if (d.address.isNotEmpty()) "${d.type}:a:${d.address}" else "${d.type}:n:${d.productName}"
+        }
+    }
+
+    private fun audioAttrList(methodName: String, vararg args: Any?): List<Pair<Int, String>> = try {
+        val m = audioService.javaClass.methods.first { it.name == methodName && it.parameterTypes.size == args.size }
+        val list = m.invoke(audioService, *args) as? List<*> ?: return emptyList()
+        list.mapNotNull { a ->
+            if (a == null) return@mapNotNull null
+            val t = a.javaClass.getMethod("getType").invoke(a) as? Int ?: return@mapNotNull null
+            val addr = (a.javaClass.getMethod("getAddress").invoke(a) as? String).orEmpty()
+            t to addr
+        }
+    } catch (_: Throwable) {
+        emptyList()
+    }
+
+    private fun matchesAudioAttr(
+        dev: android.media.AudioDeviceInfo,
+        attrs: List<Pair<Int, String>>,
+        all: List<android.media.AudioDeviceInfo>,
+    ): Boolean {
+        val sameTypeCount = all.count { it.type == dev.type }
+        val devAddr = dev.address
+        return attrs.any { (t, addr) ->
+            if (t != dev.type) return@any false
+            addr == devAddr ||
+                (addr.startsWith("XX:") && addr.length >= 5 && devAddr.length >= 5 && devAddr.endsWith(addr.takeLast(5), ignoreCase = true)) ||
+                ((addr.isEmpty() || devAddr.isEmpty()) && sameTypeCount == 1)
+        }
+    }
+
+    private fun toDeviceAttributes(dev: android.media.AudioDeviceInfo): Any {
+        val cls = Class.forName("android.media.AudioDeviceAttributes")
+        return try {
+            cls.getConstructor(android.media.AudioDeviceInfo::class.java).newInstance(dev)
+        } catch (_: Throwable) {
+            // ROLE_OUTPUT = 2
+            cls.getConstructor(Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, String::class.java)
+                .newInstance(2, dev.type, dev.address)
+        }
+    }
+
+    private fun audioList(): String {
+        val devices = outputDevices()
+        val active = audioAttrList("getDevicesForAttributes", mediaAttributes)
+            .ifEmpty { audioAttrList("getDevicesForAttributesUnprotected", mediaAttributes) }
+        val preferred = audioAttrList("getPreferredDevicesForStrategy", mediaStrategyId)
+        val arr = JSONArray()
+        for (d in devices) {
+            val o = JSONObject()
+            o.put("id", d.id)
+            o.put("type", d.type)
+            o.put("name", d.productName?.toString().orEmpty())
+            o.put("address", d.address)
+            o.put("active", matchesAudioAttr(d, active, devices))
+            o.put("preferred", matchesAudioAttr(d, preferred, devices))
+            arr.put(o)
+        }
+        return JSONObject()
+            .put("hasPreferred", preferred.isNotEmpty())
+            .put("devices", arr)
+            .toString()
+    }
+
+    private fun audioSet(deviceId: Int): String {
+        val dev = outputDevices().firstOrNull { it.id == deviceId }
+            ?: throw IllegalArgumentException("no audio output $deviceId")
+        val attr = toDeviceAttributes(dev)
+        val m = audioService.javaClass.methods.first { it.name == "setPreferredDevicesForStrategy" && it.parameterTypes.size == 2 }
+        val rc = m.invoke(audioService, mediaStrategyId, listOf(attr)) as Int
+        if (rc != 0) throw IllegalStateException("setPreferredDevicesForStrategy returned $rc")
+        return "ok"
+    }
+
+    private fun audioClear(): String {
+        val m = audioService.javaClass.methods.first { it.name == "removePreferredDevicesForStrategy" && it.parameterTypes.size == 1 }
+        val rc = m.invoke(audioService, mediaStrategyId) as Int
+        if (rc != 0) throw IllegalStateException("removePreferredDevicesForStrategy returned $rc")
+        return "ok"
     }
 
     private fun sh(cmd: String): String {

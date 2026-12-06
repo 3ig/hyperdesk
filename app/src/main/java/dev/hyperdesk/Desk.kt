@@ -71,6 +71,13 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
             "minimize" -> task()?.let(::minimize)
             "apps" -> android.util.Log.i("HyperDesk", "apps=${Apps.all.size} has(${a.getOrNull(1)})=${Apps.all.any { it.pkg == a.getOrNull(1) }}")
             "scale" -> { Prefs.scale = a.getOrNull(1)?.toIntOrNull() ?: 100; applyScale() }
+            "audio" -> when (val arg = a.getOrNull(1)) {
+                null -> Audio.refresh(svc) { android.util.Log.i("HyperDesk", "audio=$it unregistered=${Audio.unregisteredUsb}") }
+                "clear" -> resetAudio()
+                else -> arg.toIntOrNull()?.let { targetId ->
+                    Audio.refresh(svc) { list -> list.firstOrNull { it.id == targetId }?.let { selectAudio(it) } }
+                }
+            }
         }
     }
 
@@ -209,7 +216,115 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         applyScale()
         setMonitorIme(true)
         setDockDnd(true)
+        startAudio()
         refresh()
+    }
+
+    // ---- audio output routing ----
+
+    private var stopped = false
+    private var audioPickedManually = false
+    private var manualAudioId = -1
+    private var audioRegistered = false
+    private val audioSync = Runnable { syncAudio() }
+    private val audioCallback = object : android.media.AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out android.media.AudioDeviceInfo>) = scheduleAudioSync(450)
+        override fun onAudioDevicesRemoved(removedDevices: Array<out android.media.AudioDeviceInfo>) {
+            if (manualAudioId != -1 && removedDevices.any { it.id == manualAudioId }) {
+                manualAudioId = -1
+                audioPickedManually = false
+            }
+            scheduleAudioSync(450)
+        }
+    }
+
+    private fun startAudio() {
+        stopped = false
+        if (!audioRegistered) {
+            try {
+                svc.getSystemService(android.media.AudioManager::class.java)?.registerAudioDeviceCallback(audioCallback, ui)
+                audioRegistered = true
+            } catch (_: Exception) {
+            }
+        }
+        scheduleAudioSync(300)
+    }
+
+    private fun stopAudio() {
+        stopped = true
+        ui.removeCallbacks(audioSync)
+        if (audioRegistered) {
+            try {
+                svc.getSystemService(android.media.AudioManager::class.java)?.unregisterAudioDeviceCallback(audioCallback)
+            } catch (_: Exception) {
+            }
+            audioRegistered = false
+        }
+        audioPickedManually = false
+        manualAudioId = -1
+        if (Prefs.audioManaged) Audio.clear(svc)
+    }
+
+    private fun scheduleAudioSync(delayMs: Long) {
+        if (stopped) return
+        ui.removeCallbacks(audioSync)
+        ui.postDelayed(audioSync, delayMs)
+    }
+
+    /** Pin a connected USB audio interface as preferred for media so HDMI/DP audio from the monitor does not steal sound. */
+    private fun syncAudio() {
+        if (stopped) return
+        Audio.refresh(svc) { list ->
+            if (stopped || !ShellClient.connected || !Audio.helperSupported || !Prefs.preferUsbAudio || audioPickedManually) return@refresh
+            val usb = list.firstOrNull { it.isUsb } ?: return@refresh
+            if (list.any { it.isUsb && it.preferred }) return@refresh
+            val wasOnUsb = list.any { it.isUsb && it.active }
+            Audio.select(svc, usb) { ok ->
+                if (stopped) return@select
+                val nowActive = Audio.outputs.any { it.id == usb.id && it.active }
+                if (ok && nowActive && !wasOnUsb) toast("Sound → ${usb.label}")
+            }
+        }
+    }
+
+    fun selectAudio(device: AudioOutput, onDone: ((Boolean) -> Unit)? = null) {
+        val prevManual = audioPickedManually
+        val prevId = manualAudioId
+        audioPickedManually = true
+        manualAudioId = device.id
+        Audio.select(svc, device) { ok ->
+            if (!ok && !stopped) {
+                audioPickedManually = prevManual
+                manualAudioId = prevId
+                toast(if (!Audio.helperSupported) "Restart the window helper to switch sound output" else "Could not switch sound output")
+            }
+            onDone?.invoke(ok)
+        }
+    }
+
+    fun resetAudio(onDone: ((Boolean) -> Unit)? = null) {
+        val prevManual = audioPickedManually
+        val prevId = manualAudioId
+        audioPickedManually = true
+        manualAudioId = -1
+        Audio.clear(svc) { ok ->
+            if (!ok && !stopped) {
+                audioPickedManually = prevManual
+                manualAudioId = prevId
+            }
+            onDone?.invoke(ok)
+        }
+    }
+
+    fun applyPreferUsbAudio() {
+        if (stopped) return
+        if (Prefs.preferUsbAudio) {
+            audioPickedManually = false
+            manualAudioId = -1
+            syncAudio()
+        } else if (Prefs.audioManaged && !audioPickedManually) {
+            Audio.clear(svc)
+        }
     }
 
     private var touchpadOffered = false
@@ -286,6 +401,7 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         ShellClient.request("pointer_stop")
         setMonitorIme(false)
         setDockDnd(false)
+        stopAudio()
         if (panelOff) setPanel(true)
     }
 
@@ -318,6 +434,7 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         setMonitorIme(true)
         bindMice(offerTouchpad = true)
         if (Prefs.panelOff) setPanel(false)
+        scheduleAudioSync(200)
         refresh()
     }
 

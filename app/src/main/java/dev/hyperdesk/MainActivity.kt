@@ -15,6 +15,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -33,6 +35,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -168,6 +171,7 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
+    @OptIn(ExperimentalLayoutApi::class)
     @Composable
     private fun SettingsScreen() {
         var flags by remember { mutableStateOf(Sys.flagsOn(this)) }
@@ -182,6 +186,8 @@ class MainActivity : ComponentActivity() {
         var accent by remember { mutableStateOf(Prefs.accent) }
         var taskbarLeft by remember { mutableStateOf(Prefs.taskbarLeft) }
         var dockDnd by remember { mutableStateOf(Prefs.dockDnd) }
+        var preferUsbAudio by remember { mutableStateOf(Prefs.preferUsbAudio) }
+        var usbRoutingOff by remember { mutableStateOf(Audio.usbRoutingDisabled(this)) }
         var photoVersion by remember { mutableStateOf(0) }
         onPhotoPicked = { wallpaper = -1; photoVersion++ }
         val photoPreview = remember(photoVersion) { if (Wallpaper.photo.exists()) Wallpaper.render(480, 200, -1).asImageBitmap() else null }
@@ -193,6 +199,33 @@ class MainActivity : ComponentActivity() {
         var port by remember { mutableStateOf("") }
         val canWrite = Sys.canWrite(this)
 
+        var audioError by remember { mutableStateOf("") }
+        LaunchedEffect(helper) {
+            audioError = ""
+            Audio.refresh(this@MainActivity)
+            usbRoutingOff = Audio.usbRoutingDisabled(this@MainActivity)
+        }
+        DisposableEffect(Unit) {
+            val am = getSystemService(android.media.AudioManager::class.java)
+            val cb = object : android.media.AudioDeviceCallback() {
+                override fun onAudioDevicesAdded(added: Array<out android.media.AudioDeviceInfo>) = Audio.refresh(this@MainActivity)
+                override fun onAudioDevicesRemoved(removed: Array<out android.media.AudioDeviceInfo>) = Audio.refresh(this@MainActivity)
+            }
+            val usbRx = object : android.content.BroadcastReceiver() {
+                override fun onReceive(c: Context, i: Intent) = Audio.refresh(this@MainActivity)
+            }
+            val usbFilter = android.content.IntentFilter().apply {
+                addAction(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED)
+                addAction(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_DETACHED)
+            }
+            try { am?.registerAudioDeviceCallback(cb, null) } catch (_: Exception) {}
+            try { registerReceiver(usbRx, usbFilter, Context.RECEIVER_NOT_EXPORTED) } catch (_: Exception) {}
+            onDispose {
+                try { am?.unregisterAudioDeviceCallback(cb) } catch (_: Exception) {}
+                try { unregisterReceiver(usbRx) } catch (_: Exception) {}
+            }
+        }
+
         LaunchedEffect(Unit) {
             while (true) {
                 flags = Sys.flagsOn(this@MainActivity)
@@ -200,6 +233,7 @@ class MainActivity : ComponentActivity() {
                 monitor = Sys.monitor(this@MainActivity)?.let { d -> "${d.name} · ${d.mode.physicalWidth}×${d.mode.physicalHeight}" }
                 helper = ShellClient.connected
                 running = DeskService.instance != null
+                usbRoutingOff = Audio.usbRoutingDisabled(this@MainActivity)
                 delay(1000)
             }
         }
@@ -325,6 +359,61 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     Label("Larger sizes make text and controls bigger in every app on the monitor. Needs the window helper.", 13.sp, C.dim, maxLines = 3)
+                }
+
+                Card("Sound") {
+                    Label("Media output", 15.sp, C.text)
+                    val outputs = Audio.outputs
+                    if (outputs.isNotEmpty()) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            outputs.forEach { dev ->
+                                val tag = if (!dev.label.contains(dev.kind, ignoreCase = true)) "${dev.label} · ${dev.kind}" else dev.label
+                                Pill(tag, accent = dev.active) {
+                                    if (helper && Audio.helperSupported) {
+                                        audioError = ""
+                                        val onDone: (Boolean) -> Unit = { ok -> if (!ok) audioError = "Could not switch sound output." }
+                                        DeskService.instance?.desk?.selectAudio(dev, onDone) ?: Audio.select(this@MainActivity, dev, onDone)
+                                    }
+                                }
+                            }
+                            if (helper && Audio.helperSupported && Audio.hasPreferred) {
+                                Pill("Auto") {
+                                    audioError = ""
+                                    val onDone: (Boolean) -> Unit = { ok -> if (!ok) audioError = "Could not reset sound output." }
+                                    DeskService.instance?.desk?.resetAudio(onDone) ?: Audio.clear(this@MainActivity, onDone)
+                                }
+                            }
+                        }
+                    } else {
+                        Label("No audio outputs detected yet.", 13.sp, C.dim)
+                    }
+                    if (!helper) {
+                        Label("Start the window helper above to switch where sound plays.", 13.sp, C.dim, maxLines = 2)
+                    } else if (!Audio.helperSupported) {
+                        Label("Restart the window helper to enable sound output switching.", 13.sp, C.accent, maxLines = 2)
+                    } else if (audioError.isNotEmpty()) {
+                        Label(audioError, 13.sp, C.accent, maxLines = 2)
+                    }
+                    if (usbRoutingOff) {
+                        Label("USB audio routing is turned off in Developer options. Replug the USB device after turning it on.", 13.sp, C.accent, maxLines = 3)
+                        Pill("Turn on USB audio", accent = true) {
+                            Audio.enableUsbRouting(this@MainActivity) { usbRoutingOff = Audio.usbRoutingDisabled(this@MainActivity) }
+                        }
+                    }
+                    if (Audio.unregisteredUsb.isNotEmpty()) {
+                        Label(
+                            "Detected over USB (${Audio.unregisteredUsb.joinToString()}), but Android did not register it as an audio output.",
+                            13.sp, C.dim, maxLines = 3,
+                        )
+                    }
+                    Toggle(
+                        "Prefer USB audio while docked",
+                        "Automatically send sound to a USB audio interface or headset instead of the monitor's HDMI audio. Restored when you unplug.",
+                        preferUsbAudio,
+                    ) {
+                        preferUsbAudio = it; Prefs.preferUsbAudio = it
+                        DeskService.instance?.desk?.applyPreferUsbAudio()
+                    }
                 }
 
                 Card("Phone as touchpad") {

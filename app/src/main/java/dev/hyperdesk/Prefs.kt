@@ -94,6 +94,16 @@ object Prefs {
         get() = sp.getBoolean("dndManaged", false)
         set(v) = sp.edit().putBoolean("dndManaged", v).apply()
 
+    /** Automatically route media to a connected USB audio interface or headset while docked. */
+    var preferUsbAudio: Boolean
+        get() = sp.getBoolean("preferUsbAudio", true)
+        set(v) = sp.edit().putBoolean("preferUsbAudio", v).apply()
+
+    /** True while we set a preferred media output device, so we clear it when the monitor unplugs. */
+    var audioManaged: Boolean
+        get() = sp.getBoolean("audioManaged", false)
+        set(v) = sp.edit().putBoolean("audioManaged", v).apply()
+
     /** Apps the user last left maximized open maximized again. */
     fun maximized(pkg: String) = sp.getBoolean("m:$pkg", false)
     fun setMaximized(pkg: String, v: Boolean) { if (maximized(pkg) != v) sp.edit().putBoolean("m:$pkg", v).apply() }
