@@ -51,7 +51,7 @@ object Audio {
         AudioDeviceInfo.TYPE_BLE_SPEAKER,
         AudioDeviceInfo.TYPE_HDMI_EARC,
         AudioDeviceInfo.TYPE_BLE_BROADCAST,
-        31, // TYPE_DOCK_ANALOG (API 34+)
+        AudioDeviceInfo.TYPE_DOCK_ANALOG,
     )
 
     private const val USB_SUBCLASS_AUDIO_STREAMING = 2
@@ -222,7 +222,7 @@ object Audio {
             AudioDeviceInfo.TYPE_LINE_ANALOG -> name.ifEmpty { "Line out" }
             AudioDeviceInfo.TYPE_LINE_DIGITAL -> name.ifEmpty { "Digital out" }
             AudioDeviceInfo.TYPE_AUX_LINE -> name.ifEmpty { "AUX out" }
-            AudioDeviceInfo.TYPE_DOCK, 31 -> name.ifEmpty { "Dock audio" }
+            AudioDeviceInfo.TYPE_DOCK, AudioDeviceInfo.TYPE_DOCK_ANALOG -> name.ifEmpty { "Dock audio" }
             AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> name.ifEmpty { "Bluetooth" }
             AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLE_SPEAKER, AudioDeviceInfo.TYPE_BLE_BROADCAST ->
                 name.ifEmpty { "Bluetooth LE Audio" }
@@ -238,7 +238,7 @@ object Audio {
         AudioDeviceInfo.TYPE_BLE_SPEAKER, AudioDeviceInfo.TYPE_BLE_BROADCAST -> "Bluetooth"
         AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
         AudioDeviceInfo.TYPE_LINE_ANALOG, AudioDeviceInfo.TYPE_LINE_DIGITAL, AudioDeviceInfo.TYPE_AUX_LINE -> "Wired"
-        AudioDeviceInfo.TYPE_DOCK, 31 -> "Dock"
+        AudioDeviceInfo.TYPE_DOCK, AudioDeviceInfo.TYPE_DOCK_ANALOG -> "Dock"
         AudioDeviceInfo.TYPE_HEARING_AID -> "Hearing aid"
         else -> "Phone"
     }
@@ -252,7 +252,7 @@ object Audio {
         AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLE_HEADSET,
         AudioDeviceInfo.TYPE_BLE_SPEAKER, AudioDeviceInfo.TYPE_BLE_BROADCAST, AudioDeviceInfo.TYPE_HEARING_AID -> 3
         AudioDeviceInfo.TYPE_HDMI, AudioDeviceInfo.TYPE_HDMI_ARC, AudioDeviceInfo.TYPE_HDMI_EARC,
-        AudioDeviceInfo.TYPE_DOCK, 31 -> 4
+        AudioDeviceInfo.TYPE_DOCK, AudioDeviceInfo.TYPE_DOCK_ANALOG -> 4
         else -> 5
     }
 

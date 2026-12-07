@@ -863,8 +863,6 @@ object ShellServer {
 
     private fun parseLayoutResult(res: Any?): Pair<String, Int> {
         if (res == null) return "" to 0
-        // Android 14 (API 34) returned a nullable String descriptor; API 35+ returns KeyboardLayoutSelectionResult.
-        if (res is String) return res to (if (res.isNotEmpty()) 1 else 0)
         val desc = (res.javaClass.getMethod("getLayoutDescriptor").invoke(res) as? String).orEmpty()
         val criteria = (res.javaClass.getMethod("getSelectionCriteria").invoke(res) as? Int) ?: 0
         return desc to criteria
@@ -915,22 +913,17 @@ object ShellServer {
     }
 
     private fun activeKeyboardLayout(ident: Any, descriptor: String, userId: Int, imeInfo: Any?, imeSub: Any?): Pair<String, Int> {
-        val modern = im.javaClass.methods.firstOrNull { it.name == "getKeyboardLayoutForInputDevice" && it.parameterTypes.size == 4 }
-        if (modern != null) {
-            if (imeInfo != null) {
-                val direct = try {
-                    parseLayoutResult(modern.invoke(im, ident, userId, imeInfo, imeSub))
-                } catch (_: Throwable) {
-                    null
-                }
-                if (direct != null && (direct.first.isNotEmpty() || imeSub != null)) return direct
+        val getLayout = im.javaClass.methods.firstOrNull { it.name == "getKeyboardLayoutForInputDevice" && it.parameterTypes.size == 4 }
+            ?: return "" to 0
+        if (imeInfo != null) {
+            val direct = try {
+                parseLayoutResult(getLayout.invoke(im, ident, userId, imeInfo, imeSub))
+            } catch (_: Throwable) {
+                null
             }
-            return deviceOverrideLayout(ident, descriptor, userId, modern)
+            if (direct != null && (direct.first.isNotEmpty() || imeSub != null)) return direct
         }
-        // Android 13 (API 33) legacy API
-        val legacy = im.javaClass.methods.firstOrNull { it.name == "getCurrentKeyboardLayoutForInputDevice" && it.parameterTypes.size == 1 }
-        val desc = try { (legacy?.invoke(im, ident) as? String).orEmpty() } catch (_: Throwable) { "" }
-        return desc to (if (desc.isNotEmpty()) 1 else 0)
+        return deviceOverrideLayout(ident, descriptor, userId, getLayout)
     }
 
     private fun kbdList(): String {
@@ -1000,43 +993,31 @@ object ShellServer {
         if (!valid) throw IllegalArgumentException("unknown keyboard layout $layoutDescriptor")
         val ident = dev.javaClass.getMethod("getIdentifier").invoke(dev)!!
 
-        val modern = im.javaClass.methods.firstOrNull { it.name == "setKeyboardLayoutForInputDevice" && it.parameterTypes.size == 5 }
-        val override = im.javaClass.methods.firstOrNull { it.name == "setKeyboardLayoutOverrideForInputDevice" && it.parameterTypes.size == 2 }
-        if (modern != null) {
-            val userId = currentUserId()
-            val (imeInfo, imeSub) = currentIme(userId)
-            when {
-                imeInfo != null && imeSub != null -> {
-                    // Set device-level override as well (best-effort) so other IMEs/subtypes without an explicit user
-                    // mapping (e.g. voice or 0-subtype IMEs) also use the physical keyboard's layout.
-                    if (override != null) {
-                        try {
-                            override.invoke(im, ident, layoutDescriptor)
-                            layoutOverrides[dev.descriptor] = layoutDescriptor
-                        } catch (_: Throwable) {
-                        }
-                    }
-                    modern.invoke(im, ident, userId, imeInfo, imeSub, layoutDescriptor)
-                }
-                override != null -> {
-                    override.invoke(im, ident, layoutDescriptor)
-                    layoutOverrides[dev.descriptor] = layoutDescriptor
-                }
-                imeInfo != null -> modern.invoke(im, ident, userId, imeInfo, null, layoutDescriptor)
-                else -> throw IllegalStateException("no active input method for layout binding")
-            }
-            return "ok"
-        }
-
-        // Android 13 (API 33) legacy API
-        try {
-            im.javaClass.methods.firstOrNull { it.name == "addKeyboardLayoutForInputDevice" && it.parameterTypes.size == 2 }
-                ?.invoke(im, ident, layoutDescriptor)
-        } catch (_: Throwable) {
-        }
-        val legacy = im.javaClass.methods.firstOrNull { it.name == "setCurrentKeyboardLayoutForInputDevice" && it.parameterTypes.size == 2 }
+        val setLayout = im.javaClass.methods.firstOrNull { it.name == "setKeyboardLayoutForInputDevice" && it.parameterTypes.size == 5 }
             ?: throw IllegalStateException("keyboard layout API unavailable")
-        legacy.invoke(im, ident, layoutDescriptor)
+        val override = im.javaClass.methods.firstOrNull { it.name == "setKeyboardLayoutOverrideForInputDevice" && it.parameterTypes.size == 2 }
+        val userId = currentUserId()
+        val (imeInfo, imeSub) = currentIme(userId)
+        when {
+            imeInfo != null && imeSub != null -> {
+                // Set device-level override as well (best-effort) so other IMEs/subtypes without an explicit user
+                // mapping (e.g. voice or 0-subtype IMEs) also use the physical keyboard's layout.
+                if (override != null) {
+                    try {
+                        override.invoke(im, ident, layoutDescriptor)
+                        layoutOverrides[dev.descriptor] = layoutDescriptor
+                    } catch (_: Throwable) {
+                    }
+                }
+                setLayout.invoke(im, ident, userId, imeInfo, imeSub, layoutDescriptor)
+            }
+            override != null -> {
+                override.invoke(im, ident, layoutDescriptor)
+                layoutOverrides[dev.descriptor] = layoutDescriptor
+            }
+            imeInfo != null -> setLayout.invoke(im, ident, userId, imeInfo, null, layoutDescriptor)
+            else -> throw IllegalStateException("no active input method for layout binding")
+        }
         return "ok"
     }
 

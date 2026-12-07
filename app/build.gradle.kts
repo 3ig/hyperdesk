@@ -29,12 +29,12 @@ fun versionCodeOf(name: String): Int {
 
 android {
     namespace = "dev.hyperdesk"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "dev.hyperdesk"
-        minSdk = 33
-        targetSdk = 35
+        minSdk = 36
+        targetSdk = 36
         versionName = appVersionName
         versionCode = providers.gradleProperty("appVersionCode").orNull?.toInt() ?: versionCodeOf(appVersionName)
         buildConfigField("String", "REPO", "\"3ig/hyperdesk\"")

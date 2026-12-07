@@ -4,7 +4,6 @@ import android.app.ActivityOptions
 import android.app.Notification
 import android.app.PendingIntent
 import android.content.Context
-import android.os.Build
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
@@ -42,9 +41,7 @@ object Notifs {
         return try {
             val opts = ActivityOptions.makeBasic()
             opts.launchDisplayId = displayId
-            if (Build.VERSION.SDK_INT >= 34) {
-                opts.pendingIntentBackgroundActivityStartMode = ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
-            }
+            opts.pendingIntentBackgroundActivityStartMode = ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_ALWAYS
             pi.send(ctx, 0, null, null, null, null, opts.toBundle())
             true
         } catch (e: Exception) {
