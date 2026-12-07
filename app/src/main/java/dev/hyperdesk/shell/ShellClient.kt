@@ -16,7 +16,7 @@ import java.util.concurrent.Executors
 
 data class Task(
     val id: Int, val display: Int, val pkg: String, val visible: Boolean, val focused: Boolean,
-    val bounds: Rect, val scale: Float, val mode: Int, val ffmode: Int,
+    val bounds: Rect, val scale: Float, val mode: Int, val ffmode: Int, val cls: String = "",
 )
 
 /** App-side connection to [ShellServer]. All requests run on one background thread. */
@@ -157,7 +157,7 @@ object ShellClient {
             Task(
                 o.getInt("id"), o.optInt("display"), o.optString("pkg"), o.optBoolean("visible"), o.optBoolean("focused"),
                 if (b != null) Rect(b.getInt(0), b.getInt(1), b.getInt(2), b.getInt(3)) else Rect(),
-                o.optDouble("scale", 1.0).toFloat(), o.optInt("mode"), o.optInt("ffmode", -1),
+                o.optDouble("scale", 1.0).toFloat(), o.optInt("mode"), o.optInt("ffmode", -1), o.optString("cls"),
             )
         }
     }

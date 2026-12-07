@@ -243,6 +243,18 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
     /** New windows still owed a re-layout nudge: id → how many have been done. */
     private val kicks = HashMap<Int, Int>()
 
+    private var lastBackdropLaunch = -2000L
+    private var backdropResizeAttempts = 0
+    private var backdropReorderAttempts = 0
+
+    private fun ensureBackdrop() {
+        if (stopped || fullscreenId != -1) return
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastBackdropLaunch < 2000) return
+        lastBackdropLaunch = now
+        BackdropActivity.open(svc, id, screen)
+    }
+
     fun start() {
         setXiaomiDots(false)
         decor.start()
@@ -257,6 +269,7 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         setSuppressVibration(true)
         startAudio()
         startKeyboards()
+        ui.post { ensureBackdrop() }
         refresh()
     }
 
@@ -529,6 +542,7 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         ui.removeCallbacksAndMessages(null)
         decor.stop()
         taskbar.hide()
+        BackdropActivity.close()
         setXiaomiDots(true)
         ShellClient.request("mouse", -1)
         ShellClient.request("pointer_stop")
@@ -848,7 +862,9 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
                 tasks = emptyList()
                 fallbackPkgs = accessibilityPackages()
             } else {
-                val mine = list.filter { it.pkg.isNotEmpty() && it.pkg != "com.miui.home" }
+                val backdropCls = BackdropActivity::class.java.name
+                val backdrop = list.firstOrNull { it.cls == backdropCls }
+                val mine = list.filter { it.pkg.isNotEmpty() && it.pkg != "com.miui.home" && it.cls != backdropCls }
                 val ids = mine.map { it.id }.toSet()
                 order.retainAll(ids)
                 mine.forEach { if (it.id !in order) order.add(it.id) }
@@ -871,6 +887,44 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
                 if (fullscreenId != -1) {
                     val settled = android.os.SystemClock.uptimeMillis() - fullscreenSince > 1500
                     if (fullscreenId !in ids || (settled && topId != fullscreenId)) exitFullscreen()
+                }
+                if (backdrop == null) {
+                    backdropResizeAttempts = 0
+                    backdropReorderAttempts = 0
+                    ensureBackdrop()
+                } else {
+                    val s = screen
+                    val b = backdrop.bounds
+                    val needsResize = b.left > 0 || b.top > 0 || b.right < s.width() || b.bottom < deskArea.height()
+                    if (needsResize && backdropResizeAttempts < 5) {
+                        backdropResizeAttempts++
+                        ShellClient.request("resize", backdrop.id, 0, 0, s.width(), s.height())
+                        svc.scheduleRefresh(150)
+                    } else if (!needsResize) {
+                        backdropResizeAttempts = 0
+                    }
+                    val bi = if (backdrop.visible) list.indexOfFirst { it.id == backdrop.id } else -1
+                    val activeApps = if (bi >= 0) {
+                        mine.filter {
+                            it.visible && it.id in onTop && it.id !in minimized &&
+                                it.bounds.left < s.width() && it.bounds.top < s.height() && !decor.owns(it.id)
+                        }
+                    } else {
+                        emptyList()
+                    }
+                    val covered = activeApps.filter { list.indexOfFirst { w -> w.id == it.id } > bi }
+                    if (covered.isNotEmpty() && backdropReorderAttempts < 5) {
+                        backdropReorderAttempts++
+                        // Only send the backdrop to the bottom when no home launcher sits there to bury/stop it.
+                        if (list.none { it.pkg == "com.miui.home" }) ShellClient.request("hide", backdrop.id, 1)
+                        // A bare reorder can leave the surface on top (see ShellServer.focus); refocus apps bottom-to-top
+                        // to restack surfaces while keeping the exact Z-order and active window.
+                        val above = activeApps.filter { list.indexOfFirst { w -> w.id == it.id } < bi }
+                        (covered.reversed() + above.reversed()).forEach { ShellClient.request("focus", it.id) }
+                        svc.scheduleRefresh(120)
+                    } else if (covered.isEmpty()) {
+                        backdropReorderAttempts = 0
+                    }
                 }
                 tasks = mine.sortedBy { order.indexOf(it.id) }
                 tasks.forEach(::adopt)

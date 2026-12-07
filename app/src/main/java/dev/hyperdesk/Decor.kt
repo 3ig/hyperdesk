@@ -68,7 +68,7 @@ class Decor(private val desk: Desk) {
     private val painter by lazy { BarPainter(ctx.resources.displayMetrics.density) }
 
     private companion object {
-        const val L = 1; const val R = 2; const val B = 4
+        const val L = 1; const val R = 2; const val B = 4; const val T = 8
     }
 
     // ---- lifecycle ----
@@ -185,12 +185,21 @@ class Decor(private val desk: Desk) {
 
     private fun layoutBars() {
         val list = ordered()
+        val topWin = top()
+        val insetTopId = if (topWin != null && desk.helper && !desk.isMaximized(bodyOf(frame(topWin)))) topWin.id else -1
+        val th = dp(10)
+        val inn = th - th / 2
         val want = HashMap<Int, Rect>()
         val offsets = HashMap<Int, Int>()
         for ((i, t) in list.withIndex()) {
             if (!managed(t) || t.id == liftedId || !desk.helper) continue
             val f = frame(t)
-            val barRect = Rect(f.left, f.top, f.right, f.top + barH)
+            // Inset the top resizable window's title bar so a newer BarHit never Z-order-masks the resize handles.
+            val barRect = if (t.id == insetTopId) {
+                Rect(f.left + inn, f.top + inn, f.right - inn, f.top + barH)
+            } else {
+                Rect(f.left, f.top, f.right, f.top + barH)
+            }
             val span = visibleSpan(barRect, list.subList(0, i).map(::frame)) ?: continue
             want[t.id] = Rect(span.first, barRect.top, span.second, barRect.bottom)
             offsets[t.id] = span.first - f.left
@@ -229,15 +238,15 @@ class Decor(private val desk: Desk) {
         if (key == handlesAt && handles.isNotEmpty()) return
         handlesAt = Rect(key)
         if (handles.isEmpty()) {
-            for (edge in intArrayOf(L, R, B, L or B, R or B)) {
+            for (edge in intArrayOf(L, R, T, B, L or T, R or T, L or B, R or B)) {
                 val v = View(ctx)
                 v.pointerIcon = PointerIcon.getSystemIcon(
                     ctx,
                     when (edge) {
                         L, R -> PointerIcon.TYPE_HORIZONTAL_DOUBLE_ARROW
-                        B -> PointerIcon.TYPE_VERTICAL_DOUBLE_ARROW
-                        L or B -> PointerIcon.TYPE_TOP_RIGHT_DIAGONAL_DOUBLE_ARROW
-                        else -> PointerIcon.TYPE_TOP_LEFT_DIAGONAL_DOUBLE_ARROW
+                        T, B -> PointerIcon.TYPE_VERTICAL_DOUBLE_ARROW
+                        L or T, R or B -> PointerIcon.TYPE_TOP_LEFT_DIAGONAL_DOUBLE_ARROW
+                        else -> PointerIcon.TYPE_TOP_RIGHT_DIAGONAL_DOUBLE_ARROW
                     },
                 )
                 v.setOnTouchListener(ResizeListener(edge))
@@ -247,14 +256,23 @@ class Decor(private val desk: Desk) {
         }
         val rect = frame(t)
         val th = dp(10)
-        val c = dp(24)
+        val out = th / 2
+        val inn = th - out
+        // Top corners stay thin vertically (inn inside the bar) so they never overlap the close button or icon.
+        val ct = dp(18)
+        val ctIn = ct - out
+        val cb = dp(24)
+        val cbIn = cb - out
         for ((edge, v) in handles) {
             val p = when (edge) {
-                L -> params(th, rect.height() - barH - c, rect.left - th / 2, rect.top + barH)
-                R -> params(th, rect.height() - barH - c, rect.right - th / 2, rect.top + barH)
-                B -> params(rect.width() - 2 * c, th, rect.left + c, rect.bottom - th / 2)
-                L or B -> params(c, c, rect.left - th / 2, rect.bottom - c + th / 2)
-                else -> params(c, c, rect.right - c + th / 2, rect.bottom - c + th / 2)
+                L -> params(th, (rect.height() - inn - cbIn).coerceAtLeast(1), rect.left - out, rect.top + inn)
+                R -> params(th, (rect.height() - inn - cbIn).coerceAtLeast(1), rect.right - inn, rect.top + inn)
+                T -> params((rect.width() - 2 * ctIn).coerceAtLeast(1), th, rect.left + ctIn, rect.top - out)
+                B -> params((rect.width() - 2 * cbIn).coerceAtLeast(1), th, rect.left + cbIn, rect.bottom - inn)
+                L or T -> params(ct, th, rect.left - out, rect.top - out)
+                R or T -> params(ct, th, rect.right - ctIn, rect.top - out)
+                L or B -> params(cb, cb, rect.left - out, rect.bottom - cbIn)
+                else -> params(cb, cb, rect.right - cbIn, rect.bottom - cbIn)
             }
             v.visibility = View.VISIBLE
             try { wm.updateViewLayout(v, p) } catch (_: Exception) {}
@@ -343,6 +361,10 @@ class Decor(private val desk: Desk) {
 
     /** Invisible hit target over the visible part of one window's title bar. The stage does the drawing. */
     private inner class BarHit(val taskId: Int) : View(ctx) {
+        init {
+            pointerIcon = PointerIcon.getSystemIcon(ctx, PointerIcon.TYPE_ARROW)
+        }
+
         var at = Rect()
         var offsetX = 0
         var fullWidth = 0
@@ -525,6 +547,7 @@ class Decor(private val desk: Desk) {
                     cur = Rect(start)
                     if (edge and L != 0) cur.left = minOf(start.left + dx, start.right - minW)
                     if (edge and R != 0) cur.right = maxOf(start.right + dx, start.left + minW)
+                    if (edge and T != 0) cur.top = minOf(start.top + dy, start.bottom - minH).coerceAtLeast(0)
                     if (edge and B != 0) cur.bottom = maxOf(start.bottom + dy, start.top + minH).coerceAtMost(wa.bottom)
                     s.outline(cur)
                 }
