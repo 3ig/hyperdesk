@@ -78,6 +78,17 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
                     Audio.refresh(svc) { list -> list.firstOrNull { it.id == targetId }?.let { selectAudio(it) } }
                 }
             }
+            "kbd" -> when (val arg = a.getOrNull(1)) {
+                null -> Keyboard.refresh(svc) { android.util.Log.i("HyperDesk", "keyboards=$it layouts=${Keyboard.layouts.size}") }
+                else -> Keyboard.refresh(svc) { list ->
+                    val explicit = if (a.size >= 3) list.firstOrNull { it.descriptor == arg || it.id == arg.toIntOrNull() } else null
+                    val kbd = explicit ?: list.firstOrNull()
+                    val query = (if (explicit != null) a.drop(2) else a.drop(1)).joinToString(" ")
+                    val opt = Keyboard.layouts.firstOrNull { it.descriptor == query || it.descriptor.endsWith("/$query") }
+                        ?: Keyboard.layouts.firstOrNull { it.matches(query) }
+                    if (kbd != null && opt != null) selectKeyboardLayout(kbd, opt)
+                }
+            }
         }
     }
 
@@ -217,6 +228,7 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         setMonitorIme(true)
         setDockDnd(true)
         startAudio()
+        startKeyboards()
         refresh()
     }
 
@@ -327,6 +339,91 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         }
     }
 
+    // ---- physical keyboard layouts ----
+
+    private var keyboardRegistered = false
+    private val keyboardTried = HashMap<String, String>()
+    private val keyboardSync = Runnable { syncKeyboards() }
+    private val inputListener = object : android.hardware.input.InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(deviceId: Int) = scheduleKeyboardSync(350)
+        override fun onInputDeviceRemoved(deviceId: Int) {
+            keyboardTried.clear()
+            scheduleKeyboardSync(350)
+        }
+        override fun onInputDeviceChanged(deviceId: Int) = scheduleKeyboardSync(350)
+    }
+
+    private fun startKeyboards() {
+        if (!keyboardRegistered) {
+            try {
+                svc.getSystemService(android.hardware.input.InputManager::class.java)?.registerInputDeviceListener(inputListener, ui)
+                keyboardRegistered = true
+            } catch (_: Exception) {
+            }
+        }
+        scheduleKeyboardSync(350)
+    }
+
+    private fun stopKeyboards() {
+        ui.removeCallbacks(keyboardSync)
+        if (keyboardRegistered) {
+            try {
+                svc.getSystemService(android.hardware.input.InputManager::class.java)?.unregisterInputDeviceListener(inputListener)
+            } catch (_: Exception) {
+            }
+            keyboardRegistered = false
+        }
+        keyboardTried.clear()
+    }
+
+    private fun scheduleKeyboardSync(delayMs: Long) {
+        if (stopped) return
+        ui.removeCallbacks(keyboardSync)
+        ui.postDelayed(keyboardSync, delayMs)
+    }
+
+    /** Re-apply saved or default external keyboard layouts when Android leaves a keyboard on an automatic default. */
+    private fun syncKeyboards() {
+        if (stopped) return
+        Keyboard.refresh(svc) { list ->
+            if (stopped || !ShellClient.connected || !Keyboard.helperSupported) return@refresh
+            val fallback = Prefs.defaultKeyboardLayout.takeIf { it.isNotEmpty() }
+            for (kbd in list) {
+                if (kbd.userSelected) continue
+                val saved = Prefs.keyboardLayout(kbd.descriptor)
+                val targetDesc = saved ?: fallback ?: continue
+                if (kbd.layoutDescriptor == targetDesc) continue
+                if (keyboardTried[kbd.descriptor] == targetDesc) continue
+                val opt = Keyboard.findLayout(targetDesc) ?: continue
+                if (!opt.compatibleWith(kbd)) continue
+                keyboardTried[kbd.descriptor] = targetDesc
+                Keyboard.select(svc, kbd, opt, remember = saved != null) { ok ->
+                    if (!stopped && ok) toast("Keyboard → ${opt.label}")
+                }
+            }
+        }
+    }
+
+    fun selectKeyboardLayout(kbd: ExternalKeyboard, layout: KeyboardLayoutOption, onDone: ((Boolean) -> Unit)? = null) {
+        keyboardTried.remove(kbd.descriptor)
+        Keyboard.select(svc, kbd, layout) { ok ->
+            if (!stopped) {
+                if (ok) {
+                    toast("Keyboard → ${layout.display}")
+                } else {
+                    toast(if (!Keyboard.helperSupported) "Restart the window helper to change keyboard layout" else "Could not change keyboard layout")
+                }
+            }
+            onDone?.invoke(ok)
+        }
+    }
+
+    fun applyDefaultKeyboardLayout() {
+        if (stopped) return
+        keyboardTried.clear()
+        syncKeyboards()
+    }
+
     private var touchpadOffered = false
 
     /** Bind attached mice to this display; with none attached, open the phone touchpad once. */
@@ -402,6 +499,7 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         setMonitorIme(false)
         setDockDnd(false)
         stopAudio()
+        stopKeyboards()
         if (panelOff) setPanel(true)
     }
 
@@ -435,6 +533,7 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         bindMice(offerTouchpad = true)
         if (Prefs.panelOff) setPanel(false)
         scheduleAudioSync(200)
+        scheduleKeyboardSync(250)
         refresh()
     }
 

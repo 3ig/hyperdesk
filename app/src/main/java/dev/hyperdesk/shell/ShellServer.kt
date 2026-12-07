@@ -201,6 +201,8 @@ object ShellServer {
         "audio_list" -> audioList()
         "audio_set" -> audioSet(a[1].toInt())
         "audio_clear" -> audioClear()
+        "kbd_list" -> kbdList()
+        "kbd_set" -> kbdSet(a[1], a[2])
         "sh" -> sh(a.drop(1).joinToString(" "))
         else -> throw IllegalArgumentException("unknown command ${a[0]}")
     }
@@ -761,6 +763,280 @@ object ShellServer {
         val m = audioService.javaClass.methods.first { it.name == "removePreferredDevicesForStrategy" && it.parameterTypes.size == 1 }
         val rc = m.invoke(audioService, mediaStrategyId) as Int
         if (rc != 0) throw IllegalStateException("removePreferredDevicesForStrategy returned $rc")
+        return "ok"
+    }
+
+    // ---- physical keyboard layouts (requires shell's SET_KEYBOARD_LAYOUT) ----
+
+    private val imm: Any? by lazy {
+        try {
+            val b = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java).invoke(null, "input_method") as? IBinder
+                ?: return@lazy null
+            Class.forName("com.android.internal.view.IInputMethodManager\$Stub").getMethod("asInterface", IBinder::class.java).invoke(null, b)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun currentUserId(): Int = try {
+        Class.forName("android.app.ActivityManager").getMethod("getCurrentUser").invoke(null) as? Int ?: 0
+    } catch (_: Throwable) {
+        0
+    }
+
+    private fun extractSafeList(obj: Any?): List<*> {
+        if (obj == null) return emptyList<Any>()
+        if (obj is List<*>) return obj
+        return try {
+            obj.javaClass.getMethod("extractFrom", obj.javaClass).invoke(null, obj) as? List<*> ?: emptyList<Any>()
+        } catch (_: Throwable) {
+            emptyList<Any>()
+        }
+    }
+
+    private fun currentIme(userId: Int): Pair<Any?, Any?> {
+        val svc = imm ?: return null to null
+        val imeInfo = try {
+            svc.javaClass.getMethod("getCurrentInputMethodInfoAsUser", Int::class.javaPrimitiveType).invoke(svc, userId)
+        } catch (_: Throwable) {
+            null
+        } ?: run {
+            val list = try {
+                val m = svc.javaClass.methods.firstOrNull { it.name == "getEnabledInputMethodList" && it.parameterTypes.size == 1 }
+                    ?: svc.javaClass.methods.firstOrNull { it.name == "getEnabledInputMethodList" && it.parameterTypes.isEmpty() }
+                extractSafeList(if (m == null) null else if (m.parameterTypes.size == 1) m.invoke(svc, userId) else m.invoke(svc))
+            } catch (_: Throwable) {
+                emptyList<Any>()
+            }
+            val def = sh("settings get secure default_input_method").trim()
+            list.firstOrNull { it?.javaClass?.getMethod("getId")?.invoke(it) == def } ?: list.firstOrNull()
+        }
+
+        val imeSub = try {
+            svc.javaClass.getMethod("getCurrentInputMethodSubtype", Int::class.javaPrimitiveType).invoke(svc, userId)
+        } catch (_: NoSuchMethodException) {
+            try { svc.javaClass.getMethod("getCurrentInputMethodSubtype").invoke(svc) } catch (_: Throwable) { null }
+        } catch (_: Throwable) {
+            null
+        } ?: run {
+            val id = try { imeInfo?.javaClass?.getMethod("getId")?.invoke(imeInfo) as? String } catch (_: Throwable) { null }
+            if (id == null) return@run null
+            val subs = try {
+                val m = svc.javaClass.methods.firstOrNull { it.name == "getEnabledInputMethodSubtypeList" && it.parameterTypes.size == 3 }
+                    ?: svc.javaClass.methods.firstOrNull { it.name == "getEnabledInputMethodSubtypeList" && it.parameterTypes.size == 2 }
+                extractSafeList(
+                    when (m?.parameterTypes?.size) {
+                        3 -> m.invoke(svc, id, true, userId)
+                        2 -> m.invoke(svc, id, true)
+                        else -> null
+                    },
+                )
+            } catch (_: Throwable) {
+                emptyList<Any>()
+            }
+            subs.firstOrNull {
+                try { it?.javaClass?.getMethod("getMode")?.invoke(it) == "keyboard" } catch (_: Throwable) { false }
+            } ?: subs.firstOrNull()
+        }
+        return imeInfo to imeSub
+    }
+
+    private fun externalKeyboards(): List<InputDevice> {
+        val ids = im.javaClass.getMethod("getInputDeviceIds").invoke(im) as IntArray
+        val seen = HashSet<String>()
+        val out = ArrayList<InputDevice>()
+        for (id in ids) {
+            val dev = im.javaClass.getMethod("getInputDevice", Int::class.javaPrimitiveType).invoke(im, id) as? InputDevice ?: continue
+            if (!dev.isExternal || dev.isVirtual || !dev.isEnabled) continue
+            if (dev.keyboardType != InputDevice.KEYBOARD_TYPE_ALPHABETIC) continue
+            if (!dev.supportsSource(InputDevice.SOURCE_KEYBOARD)) continue
+            if (dev.name.contains("HyperDesk")) continue
+            if (seen.add(dev.descriptor)) out.add(dev)
+        }
+        return out
+    }
+
+    private val layoutOverrides = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    private fun allKeyboardLayouts(): Array<*> =
+        (im.javaClass.getMethod("getKeyboardLayouts").invoke(im) as? Array<*>) ?: emptyArray<Any>()
+
+    private fun parseLayoutResult(res: Any?): Pair<String, Int> {
+        if (res == null) return "" to 0
+        // Android 14 (API 34) returned a nullable String descriptor; API 35+ returns KeyboardLayoutSelectionResult.
+        if (res is String) return res to (if (res.isNotEmpty()) 1 else 0)
+        val desc = (res.javaClass.getMethod("getLayoutDescriptor").invoke(res) as? String).orEmpty()
+        val criteria = (res.javaClass.getMethod("getSelectionCriteria").invoke(res) as? Int) ?: 0
+        return desc to criteria
+    }
+
+    /**
+     * When the active IME has no subtypes, calling getKeyboardLayoutForInputDevice with a null subtype throws
+     * SecurityException as uid 2000 on Android 15+. Probe any IME with a subtype for a device-level override
+     * (`LAYOUT_SELECTION_CRITERIA_DEVICE` = 2), falling back to the override last set by this server.
+     */
+    private fun deviceOverrideLayout(
+        ident: Any,
+        descriptor: String,
+        userId: Int,
+        getLayout: java.lang.reflect.Method,
+    ): Pair<String, Int> {
+        val svc = imm
+        if (svc != null) {
+            val allImes = try {
+                val m = svc.javaClass.methods.firstOrNull { it.name == "getInputMethodList" && it.parameterTypes.size == 2 }
+                    ?: svc.javaClass.methods.firstOrNull { it.name == "getInputMethodList" && it.parameterTypes.size == 1 }
+                extractSafeList(
+                    when (m?.parameterTypes?.size) {
+                        2 -> m.invoke(svc, userId, 0)
+                        1 -> m.invoke(svc, userId)
+                        else -> null
+                    },
+                )
+            } catch (_: Throwable) {
+                emptyList<Any>()
+            }
+            for (imi in allImes) {
+                if (imi == null) continue
+                val count = try { imi.javaClass.getMethod("getSubtypeCount").invoke(imi) as? Int ?: 0 } catch (_: Throwable) { 0 }
+                if (count <= 0) continue
+                val sub = try { imi.javaClass.getMethod("getSubtypeAt", Int::class.javaPrimitiveType).invoke(imi, 0) } catch (_: Throwable) { null }
+                    ?: continue
+                val (desc, criteria) = try {
+                    parseLayoutResult(getLayout.invoke(im, ident, userId, imi, sub))
+                } catch (_: Throwable) {
+                    continue
+                }
+                if (criteria == 2 && desc.isNotEmpty()) return desc to criteria
+            }
+        }
+        val cached = layoutOverrides[descriptor]
+        return if (!cached.isNullOrEmpty()) cached to 2 else "" to 0
+    }
+
+    private fun activeKeyboardLayout(ident: Any, descriptor: String, userId: Int, imeInfo: Any?, imeSub: Any?): Pair<String, Int> {
+        val modern = im.javaClass.methods.firstOrNull { it.name == "getKeyboardLayoutForInputDevice" && it.parameterTypes.size == 4 }
+        if (modern != null) {
+            if (imeInfo != null) {
+                val direct = try {
+                    parseLayoutResult(modern.invoke(im, ident, userId, imeInfo, imeSub))
+                } catch (_: Throwable) {
+                    null
+                }
+                if (direct != null && (direct.first.isNotEmpty() || imeSub != null)) return direct
+            }
+            return deviceOverrideLayout(ident, descriptor, userId, modern)
+        }
+        // Android 13 (API 33) legacy API
+        val legacy = im.javaClass.methods.firstOrNull { it.name == "getCurrentKeyboardLayoutForInputDevice" && it.parameterTypes.size == 1 }
+        val desc = try { (legacy?.invoke(im, ident) as? String).orEmpty() } catch (_: Throwable) { "" }
+        return desc to (if (desc.isNotEmpty()) 1 else 0)
+    }
+
+    private fun kbdList(): String {
+        val userId = currentUserId()
+        val (imeInfo, imeSub) = currentIme(userId)
+        val rawLayouts = allKeyboardLayouts()
+        val labelsByDesc = HashMap<String, String>()
+        val layoutsJson = JSONArray()
+        for (l in rawLayouts) {
+            if (l == null) continue
+            val desc = (l.javaClass.getMethod("getDescriptor").invoke(l) as? String).orEmpty()
+            if (desc.isEmpty()) continue
+            val label = (l.javaClass.getMethod("getLabel").invoke(l) as? String).orEmpty()
+            labelsByDesc[desc] = label
+            val col = try { (l.javaClass.getMethod("getCollection").invoke(l) as? String).orEmpty() } catch (_: Throwable) { "" }
+            val lt = try { (l.javaClass.getMethod("getLayoutType").invoke(l) as? String).orEmpty() } catch (_: Throwable) { "" }
+            val locales = try {
+                val ll = l.javaClass.getMethod("getLocales").invoke(l) as? android.os.LocaleList
+                ll?.toLanguageTags().orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+            val vid = try { l.javaClass.getMethod("getVendorId").invoke(l) as? Int ?: -1 } catch (_: Throwable) { -1 }
+            val pid = try { l.javaClass.getMethod("getProductId").invoke(l) as? Int ?: -1 } catch (_: Throwable) { -1 }
+            layoutsJson.put(
+                JSONObject()
+                    .put("descriptor", desc)
+                    .put("label", label)
+                    .put("layoutType", lt)
+                    .put("collection", col)
+                    .put("locales", locales)
+                    .put("vendorId", vid)
+                    .put("productId", pid),
+            )
+        }
+
+        val kbdsJson = JSONArray()
+        for (dev in externalKeyboards()) {
+            val ident = dev.javaClass.getMethod("getIdentifier").invoke(dev)!!
+            val (layoutDesc, criteria) = activeKeyboardLayout(ident, dev.descriptor, userId, imeInfo, imeSub)
+            kbdsJson.put(
+                JSONObject()
+                    .put("id", dev.id)
+                    .put("descriptor", dev.descriptor)
+                    .put("vendorId", dev.vendorId)
+                    .put("productId", dev.productId)
+                    .put("name", dev.name)
+                    .put("layout", layoutDesc)
+                    .put("layoutLabel", labelsByDesc[layoutDesc].orEmpty())
+                    .put("criteria", criteria),
+            )
+        }
+        return JSONObject()
+            .put("keyboards", kbdsJson)
+            .put("layouts", layoutsJson)
+            .toString()
+    }
+
+    private fun kbdSet(deviceKey: String, layoutDescriptor: String): String {
+        if (layoutDescriptor.isBlank()) throw IllegalArgumentException("empty keyboard layout descriptor")
+        val targetId = deviceKey.toIntOrNull()
+        val dev = externalKeyboards().firstOrNull { it.descriptor == deviceKey || (targetId != null && it.id == targetId) }
+            ?: throw IllegalArgumentException("no external keyboard $deviceKey")
+        val valid = allKeyboardLayouts().any { l ->
+            l != null && (l.javaClass.getMethod("getDescriptor").invoke(l) as? String) == layoutDescriptor
+        }
+        if (!valid) throw IllegalArgumentException("unknown keyboard layout $layoutDescriptor")
+        val ident = dev.javaClass.getMethod("getIdentifier").invoke(dev)!!
+
+        val modern = im.javaClass.methods.firstOrNull { it.name == "setKeyboardLayoutForInputDevice" && it.parameterTypes.size == 5 }
+        val override = im.javaClass.methods.firstOrNull { it.name == "setKeyboardLayoutOverrideForInputDevice" && it.parameterTypes.size == 2 }
+        if (modern != null) {
+            val userId = currentUserId()
+            val (imeInfo, imeSub) = currentIme(userId)
+            when {
+                imeInfo != null && imeSub != null -> {
+                    // Set device-level override as well (best-effort) so other IMEs/subtypes without an explicit user
+                    // mapping (e.g. voice or 0-subtype IMEs) also use the physical keyboard's layout.
+                    if (override != null) {
+                        try {
+                            override.invoke(im, ident, layoutDescriptor)
+                            layoutOverrides[dev.descriptor] = layoutDescriptor
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    modern.invoke(im, ident, userId, imeInfo, imeSub, layoutDescriptor)
+                }
+                override != null -> {
+                    override.invoke(im, ident, layoutDescriptor)
+                    layoutOverrides[dev.descriptor] = layoutDescriptor
+                }
+                imeInfo != null -> modern.invoke(im, ident, userId, imeInfo, null, layoutDescriptor)
+                else -> throw IllegalStateException("no active input method for layout binding")
+            }
+            return "ok"
+        }
+
+        // Android 13 (API 33) legacy API
+        try {
+            im.javaClass.methods.firstOrNull { it.name == "addKeyboardLayoutForInputDevice" && it.parameterTypes.size == 2 }
+                ?.invoke(im, ident, layoutDescriptor)
+        } catch (_: Throwable) {
+        }
+        val legacy = im.javaClass.methods.firstOrNull { it.name == "setCurrentKeyboardLayoutForInputDevice" && it.parameterTypes.size == 2 }
+            ?: throw IllegalStateException("keyboard layout API unavailable")
+        legacy.invoke(im, ident, layoutDescriptor)
         return "ok"
     }
 

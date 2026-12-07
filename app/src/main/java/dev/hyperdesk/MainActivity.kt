@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -34,10 +36,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -45,6 +50,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -200,16 +206,28 @@ class MainActivity : ComponentActivity() {
         val canWrite = Sys.canWrite(this)
 
         var audioError by remember { mutableStateOf("") }
+        var kbdError by remember { mutableStateOf("") }
+        var expandedKbd by remember { mutableStateOf<String?>(null) }
+        var kbdQuery by remember { mutableStateOf("") }
+        var defaultKbdLayout by remember { mutableStateOf(Prefs.defaultKeyboardLayout) }
         LaunchedEffect(helper) {
             audioError = ""
+            kbdError = ""
             Audio.refresh(this@MainActivity)
+            Keyboard.refresh(this@MainActivity)
             usbRoutingOff = Audio.usbRoutingDisabled(this@MainActivity)
         }
         DisposableEffect(Unit) {
             val am = getSystemService(android.media.AudioManager::class.java)
+            val im = getSystemService(android.hardware.input.InputManager::class.java)
             val cb = object : android.media.AudioDeviceCallback() {
                 override fun onAudioDevicesAdded(added: Array<out android.media.AudioDeviceInfo>) = Audio.refresh(this@MainActivity)
                 override fun onAudioDevicesRemoved(removed: Array<out android.media.AudioDeviceInfo>) = Audio.refresh(this@MainActivity)
+            }
+            val inputCb = object : android.hardware.input.InputManager.InputDeviceListener {
+                override fun onInputDeviceAdded(deviceId: Int) = Keyboard.refresh(this@MainActivity)
+                override fun onInputDeviceRemoved(deviceId: Int) = Keyboard.refresh(this@MainActivity)
+                override fun onInputDeviceChanged(deviceId: Int) = Keyboard.refresh(this@MainActivity)
             }
             val usbRx = object : android.content.BroadcastReceiver() {
                 override fun onReceive(c: Context, i: Intent) = Audio.refresh(this@MainActivity)
@@ -219,9 +237,11 @@ class MainActivity : ComponentActivity() {
                 addAction(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_DETACHED)
             }
             try { am?.registerAudioDeviceCallback(cb, null) } catch (_: Exception) {}
+            try { im?.registerInputDeviceListener(inputCb, null) } catch (_: Exception) {}
             try { registerReceiver(usbRx, usbFilter, Context.RECEIVER_NOT_EXPORTED) } catch (_: Exception) {}
             onDispose {
                 try { am?.unregisterAudioDeviceCallback(cb) } catch (_: Exception) {}
+                try { im?.unregisterInputDeviceListener(inputCb) } catch (_: Exception) {}
                 try { unregisterReceiver(usbRx) } catch (_: Exception) {}
             }
         }
@@ -241,7 +261,7 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(Adb.pairingPort) { if (Adb.pairingPort > 0) { port = Adb.pairingPort.toString(); showPair = true } }
         LaunchedEffect(Adb.status) { if (Adb.status.startsWith("Not paired")) showPair = true }
 
-        Box(Modifier.fillMaxSize().background(Color(0xFF0D0F12)).systemBarsPadding(), contentAlignment = Alignment.TopCenter) {
+        Box(Modifier.fillMaxSize().background(Color(0xFF0D0F12)).systemBarsPadding().imePadding(), contentAlignment = Alignment.TopCenter) {
             Column(
                 Modifier.widthIn(max = 760.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(22.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -413,6 +433,138 @@ class MainActivity : ComponentActivity() {
                     ) {
                         preferUsbAudio = it; Prefs.preferUsbAudio = it
                         DeskService.instance?.desk?.applyPreferUsbAudio()
+                    }
+                }
+
+                Card("Keyboard") {
+                    Label("External keyboard layout", 15.sp, C.text)
+                    val canPickKbd = helper && Keyboard.helperSupported
+                    val keyboards = Keyboard.keyboards
+                    if (keyboards.isNotEmpty()) {
+                        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            keyboards.forEach { kbd ->
+                                key(kbd.descriptor) {
+                                    val open = canPickKbd && expandedKbd == kbd.descriptor
+                                    val rot by animateFloatAsState(if (open) 180f else 0f, tween(140), label = "kbdRowChev")
+                                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(C.field)) {
+                                        HoverBox(
+                                            Modifier.fillMaxWidth(),
+                                            radius = 12.dp,
+                                            onClick = {
+                                                if (!canPickKbd) return@HoverBox
+                                                expandedKbd = if (open) null else kbd.descriptor
+                                                kbdQuery = ""
+                                                if (!open) Keyboard.refresh(this@MainActivity)
+                                            },
+                                        ) {
+                                            Row(
+                                                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Glyph(Icon.Keyboard, if (kbd.userSelected) C.accent else C.dim, 18.dp)
+                                                Spacer(Modifier.width(12.dp))
+                                                Column(Modifier.weight(1f)) {
+                                                    Label(kbd.label, 14.sp, C.text, FontWeight.Medium)
+                                                    Label(
+                                                        kbd.layoutDisplay,
+                                                        12.sp,
+                                                        if (kbd.userSelected) C.accent else C.dim,
+                                                    )
+                                                }
+                                                if (canPickKbd) {
+                                                    Box(Modifier.graphicsLayer { rotationZ = rot }) { Glyph(Icon.Chevron, C.dim, 16.dp) }
+                                                }
+                                            }
+                                        }
+                                        if (open) {
+                                            KeyboardLayoutPicker(
+                                                keyboard = kbd,
+                                                activeDescriptor = kbd.layoutDescriptor,
+                                                query = kbdQuery,
+                                                onQueryChange = { kbdQuery = it },
+                                                onPick = { opt ->
+                                                    if (opt == null) return@KeyboardLayoutPicker
+                                                    kbdError = ""
+                                                    val onDone: (Boolean) -> Unit = { ok ->
+                                                        if (ok) {
+                                                            expandedKbd = null
+                                                            kbdQuery = ""
+                                                        } else {
+                                                            kbdError = "Could not change keyboard layout."
+                                                        }
+                                                    }
+                                                    DeskService.instance?.desk?.selectKeyboardLayout(kbd, opt, onDone)
+                                                        ?: Keyboard.select(this@MainActivity, kbd, opt, onDone = onDone)
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Label("No external keyboard connected. Plug in a USB or Bluetooth keyboard to change its layout.", 13.sp, C.dim, maxLines = 2)
+                    }
+
+                    val defaultOpen = canPickKbd && expandedKbd == "__default__"
+                    val defaultRot by animateFloatAsState(if (defaultOpen) 180f else 0f, tween(140), label = "kbdDefChev")
+                    val defaultOpt = Keyboard.findLayout(defaultKbdLayout)
+                    val defaultLabel = defaultOpt?.display
+                        ?: Keyboard.formatDescriptorFallback(defaultKbdLayout).ifEmpty { "System default" }
+                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(C.field)) {
+                        HoverBox(
+                            Modifier.fillMaxWidth(),
+                            radius = 12.dp,
+                            onClick = {
+                                if (!canPickKbd) return@HoverBox
+                                expandedKbd = if (defaultOpen) null else "__default__"
+                                kbdQuery = ""
+                                if (!defaultOpen) Keyboard.refresh(this@MainActivity)
+                            },
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Label("Default for new keyboards", 14.sp, C.text)
+                                    Label(defaultLabel, 12.sp, if (defaultKbdLayout.isNotEmpty()) C.accent else C.dim)
+                                }
+                                if (canPickKbd) {
+                                    Box(Modifier.graphicsLayer { rotationZ = defaultRot }) { Glyph(Icon.Chevron, C.dim, 16.dp) }
+                                }
+                            }
+                        }
+                        if (defaultOpen) {
+                            KeyboardLayoutPicker(
+                                keyboard = null,
+                                activeDescriptor = defaultKbdLayout,
+                                query = kbdQuery,
+                                onQueryChange = { kbdQuery = it },
+                                includeSystemDefault = true,
+                                onPick = { opt ->
+                                    val next = opt?.descriptor.orEmpty()
+                                    defaultKbdLayout = next
+                                    Prefs.defaultKeyboardLayout = next
+                                    if (next.isNotEmpty()) Keyboard.recordRecent(next)
+                                    expandedKbd = null
+                                    kbdQuery = ""
+                                    DeskService.instance?.desk?.applyDefaultKeyboardLayout()
+                                },
+                            )
+                        }
+                    }
+                    Label("Applied automatically to newly connected external keyboards that have no layout set yet.", 13.sp, C.dim, maxLines = 2)
+
+                    if (!helper) {
+                        Label("Start the window helper above to change keyboard layouts.", 13.sp, C.dim, maxLines = 2)
+                    } else if (!Keyboard.helperSupported) {
+                        Label("Restart the window helper to enable keyboard layout switching.", 13.sp, C.accent, maxLines = 2)
+                    } else if (kbdError.isNotEmpty()) {
+                        Label(kbdError, 13.sp, C.accent, maxLines = 2)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Pill("System keyboard settings") { Keyboard.openSystemSettings(this@MainActivity) }
                     }
                 }
 
@@ -805,6 +957,116 @@ class MainActivity : ComponentActivity() {
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Color(0xFF0B0C0E)).padding(12.dp),
                 TextStyle(color = C.text, fontSize = 12.sp, fontFamily = FontFamily.Monospace),
             )
+        }
+    }
+
+    @Composable
+    private fun KeyboardLayoutPicker(
+        keyboard: ExternalKeyboard?,
+        activeDescriptor: String,
+        query: String,
+        onQueryChange: (String) -> Unit,
+        includeSystemDefault: Boolean = false,
+        onPick: (KeyboardLayoutOption?) -> Unit,
+    ) {
+        Column(
+            Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x14FFFFFF)))
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Color(0xFF0B0C0E))
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Glyph(Icon.Search, C.dim, 14.dp)
+                Spacer(Modifier.width(8.dp))
+                Box(Modifier.weight(1f)) {
+                    if (query.isEmpty()) Label("Search layouts (e.g. German, QWERTZ)", 13.sp, C.dim)
+                    BasicTextField(
+                        query, onQueryChange, Modifier.fillMaxWidth(), singleLine = true,
+                        textStyle = TextStyle(color = C.text, fontSize = 13.sp),
+                        cursorBrush = SolidColor(C.accent),
+                    )
+                }
+                if (query.isNotEmpty()) {
+                    HoverBox(Modifier.height(22.dp), radius = 6.dp, onClick = { onQueryChange("") }) {
+                        Label("Clear", 11.sp, C.dim, modifier = Modifier.padding(horizontal = 6.dp))
+                    }
+                }
+            }
+
+            val (pinned, rest) = Keyboard.orderedLayouts(keyboard, activeDescriptor)
+            val all = pinned + rest
+            val filtered = if (query.isBlank()) null else all.filter { it.matches(query) }
+
+            @Composable
+            fun LayoutRow(label: String, tag: String, selected: Boolean, onClick: () -> Unit) {
+                HoverBox(
+                    Modifier.fillMaxWidth().height(38.dp),
+                    selected = selected,
+                    radius = 9.dp,
+                    onClick = onClick,
+                ) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier.size(7.dp).clip(CircleShape)
+                                .background(if (selected) C.accent else Color.Transparent),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Label(
+                            label, 13.sp,
+                            if (selected) C.text else C.dim,
+                            if (selected) FontWeight.Medium else FontWeight.Normal,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (tag.isNotEmpty() && !label.contains(tag, ignoreCase = true)) {
+                            Label(tag, 11.sp, C.dim)
+                        }
+                    }
+                }
+            }
+
+            Column(
+                Modifier.fillMaxWidth().heightIn(max = 260.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                val showDefault = includeSystemDefault &&
+                    query.trim().lowercase().split(' ').filter { it.isNotEmpty() }.all { it in "system default auto" }
+                if (showDefault) {
+                    LayoutRow("System default", "", activeDescriptor.isEmpty()) { onPick(null) }
+                }
+                if (all.isEmpty()) {
+                    Label(
+                        if (Keyboard.layoutsLoaded) "No keyboard layouts available." else "Loading layouts…",
+                        12.sp, C.dim, modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    )
+                } else if (filtered != null) {
+                    if (filtered.isEmpty() && !showDefault) {
+                        Label("No layouts match \"$query\".", 12.sp, C.dim, modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp))
+                    } else {
+                        filtered.forEach { opt ->
+                            key(opt.descriptor) {
+                                LayoutRow(opt.label, opt.typeTag, opt.descriptor == activeDescriptor) { onPick(opt) }
+                            }
+                        }
+                    }
+                } else {
+                    pinned.forEach { opt ->
+                        key("p:${opt.descriptor}") {
+                            LayoutRow(opt.label, opt.typeTag, opt.descriptor == activeDescriptor) { onPick(opt) }
+                        }
+                    }
+                    if (pinned.isNotEmpty() && rest.isNotEmpty()) {
+                        Box(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp).height(1.dp).background(Color(0x14FFFFFF)))
+                    }
+                    rest.forEach { opt ->
+                        key(opt.descriptor) {
+                            LayoutRow(opt.label, opt.typeTag, opt.descriptor == activeDescriptor) { onPick(opt) }
+                        }
+                    }
+                }
+            }
         }
     }
 

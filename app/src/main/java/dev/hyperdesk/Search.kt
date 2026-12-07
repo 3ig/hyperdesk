@@ -18,6 +18,7 @@ object Search {
         "Storage" to Settings.ACTION_INTERNAL_STORAGE_SETTINGS,
         "Date and time" to Settings.ACTION_DATE_SETTINGS,
         "Language and keyboard" to Settings.ACTION_INPUT_METHOD_SETTINGS,
+        "Physical keyboard" to Settings.ACTION_HARD_KEYBOARD_SETTINGS,
         "Developer options" to Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS,
         "Accessibility" to Settings.ACTION_ACCESSIBILITY_SETTINGS,
     )

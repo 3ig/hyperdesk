@@ -104,6 +104,19 @@ object Prefs {
         get() = sp.getBoolean("audioManaged", false)
         set(v) = sp.edit().putBoolean("audioManaged", v).apply()
 
+    /** Default layout descriptor applied automatically to newly attached external keyboards ("" = system default). */
+    var defaultKeyboardLayout: String
+        get() = sp.getString("defaultKeyboardLayout", "") ?: ""
+        set(v) = sp.edit().putString("defaultKeyboardLayout", v).apply()
+
+    /** Recently picked keyboard layout descriptors, most recent first. */
+    var recentKeyboardLayouts: List<String>
+        get() = (sp.getString("recentKeyboardLayouts", "") ?: "").split('\n').filter { it.isNotEmpty() }
+        set(v) = sp.edit().putString("recentKeyboardLayouts", v.joinToString("\n")).apply()
+
+    fun keyboardLayout(descriptor: String): String? = sp.getString("kl:$descriptor", null)?.takeIf { it.isNotEmpty() }
+    fun setKeyboardLayout(descriptor: String, layout: String) = sp.edit().putString("kl:$descriptor", layout).apply()
+
     /** Apps the user last left maximized open maximized again. */
     fun maximized(pkg: String) = sp.getBoolean("m:$pkg", false)
     fun setMaximized(pkg: String, v: Boolean) { if (maximized(pkg) != v) sp.edit().putBoolean("m:$pkg", v).apply() }

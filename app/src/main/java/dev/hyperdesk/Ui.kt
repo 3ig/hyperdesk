@@ -137,7 +137,7 @@ fun Appear(origin: TransformOrigin = TransformOrigin(0.5f, 1f), content: @Compos
     ) { content() }
 }
 
-enum class Icon { Wifi, Bluetooth, Phone, Camera, Volume, Gear, Prev, Play, Next, Search, Globe, Equals, Usb, Chevron }
+enum class Icon { Wifi, Bluetooth, Phone, Camera, Volume, Gear, Prev, Play, Next, Search, Globe, Equals, Usb, Chevron, Keyboard }
 
 /** Small line icons drawn in code, so they stay crisp at any density and need no assets. */
 @Composable
@@ -201,6 +201,12 @@ fun Glyph(icon: Icon, color: Color, size: Dp = 18.dp) = Canvas(Modifier.size(siz
         }
         Icon.Chevron -> {
             line(0.22f, 0.36f, 0.5f, 0.66f); line(0.5f, 0.66f, 0.78f, 0.36f)
+        }
+        Icon.Keyboard -> {
+            drawRoundRect(color, Offset(w * 0.06f, h * 0.22f), Size(w * 0.88f, h * 0.56f), CornerRadius(w * 0.1f), style = st)
+            for (x in listOf(0.22f, 0.36f, 0.5f, 0.64f, 0.78f)) drawCircle(color, w * 0.038f, Offset(w * x, h * 0.39f))
+            for (x in listOf(0.27f, 0.42f, 0.58f, 0.73f)) drawCircle(color, w * 0.038f, Offset(w * x, h * 0.52f))
+            line(0.3f, 0.65f, 0.7f, 0.65f)
         }
     }
 }
@@ -630,6 +636,8 @@ fun QuickPanelContent(desk: Desk) {
     var max by remember { mutableStateOf(audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)) }
     var volume by remember { mutableStateOf(audio.getStreamVolume(AudioManager.STREAM_MUSIC) / max.toFloat()) }
     var audioExpanded by remember { mutableStateOf(false) }
+    var kbdExpanded by remember { mutableStateOf(false) }
+    var selectedKbdDesc by remember { mutableStateOf("") }
     var usbRoutingOff by remember { mutableStateOf(Audio.usbRoutingDisabled(ctx)) }
     var wifi by remember { mutableStateOf<Boolean?>(null) }
     var bt by remember { mutableStateOf<Boolean?>(null) }
@@ -640,6 +648,7 @@ fun QuickPanelContent(desk: Desk) {
     }
     LaunchedEffect(Unit) {
         Audio.refresh(ctx)
+        Keyboard.refresh(ctx)
         usbRoutingOff = Audio.usbRoutingDisabled(ctx)
         readVolume()
         ShellClient.request("sh", "settings get global wifi_on; settings get global bluetooth_on") { r ->
@@ -663,9 +672,13 @@ fun QuickPanelContent(desk: Desk) {
         ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
     }
     val shape = RoundedCornerShape(20.dp)
+    val maxPanelH = with(androidx.compose.ui.platform.LocalDensity.current) {
+        (desk.deskArea.height() - desk.dp(24)).coerceAtLeast(desk.dp(240)).toDp()
+    }
     Appear(TransformOrigin(1f, 1f)) {
         Column(
-            Modifier.fillMaxWidth().clip(shape).background(C.surface).border(1.dp, C.stroke, shape).padding(18.dp),
+            Modifier.fillMaxWidth().heightIn(max = maxPanelH).clip(shape).background(C.surface).border(1.dp, C.stroke, shape)
+                .verticalScroll(rememberScrollState()).padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
@@ -721,6 +734,7 @@ fun QuickPanelContent(desk: Desk) {
                     onClick = {
                         audioExpanded = !audioExpanded
                         if (audioExpanded) {
+                            kbdExpanded = false
                             Audio.refresh(ctx)
                             usbRoutingOff = Audio.usbRoutingDisabled(ctx)
                         }
@@ -811,6 +825,132 @@ fun QuickPanelContent(desk: Desk) {
                             Label("Helper offline — cannot switch output.", 11.sp, C.accent, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
                         } else if (!Audio.helperSupported) {
                             Label("Restart the window helper to switch output.", 11.sp, C.accent, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+                        }
+                    }
+                }
+            }
+
+            val keyboards = Keyboard.keyboards
+            if (keyboards.isNotEmpty()) {
+                val activeKbd = keyboards.firstOrNull { it.descriptor == selectedKbdDesc } ?: keyboards.first()
+                val kbdChevronRot by animateFloatAsState(if (kbdExpanded) 180f else 0f, tween(140), label = "kbdChevron")
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(C.field)) {
+                    HoverBox(
+                        Modifier.fillMaxWidth().height(38.dp),
+                        radius = 10.dp,
+                        onClick = {
+                            kbdExpanded = !kbdExpanded
+                            if (kbdExpanded) {
+                                audioExpanded = false
+                                Keyboard.refresh(ctx)
+                            }
+                        },
+                    ) {
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Glyph(Icon.Keyboard, if (activeKbd.userSelected) C.accent else C.dim, 15.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Label(
+                                activeKbd.layoutDisplay,
+                                12.sp, C.text, FontWeight.Medium, modifier = Modifier.weight(1f),
+                            )
+                            if (keyboards.size > 1) {
+                                Label("${keyboards.size}", 11.sp, C.dim)
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            Box(Modifier.graphicsLayer { rotationZ = kbdChevronRot }) { Glyph(Icon.Chevron, C.dim, 14.dp) }
+                        }
+                    }
+                    if (kbdExpanded) {
+                        Column(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 2.dp, bottom = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Label("Keyboard layout", 11.sp, C.dim, FontWeight.Medium)
+                                if (keyboards.size == 1) {
+                                    Spacer(Modifier.width(8.dp))
+                                    Label(activeKbd.label, 11.sp, C.dim, modifier = Modifier.weight(1f), align = TextAlign.End)
+                                }
+                            }
+                            if (keyboards.size > 1) {
+                                Row(
+                                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp, vertical = 2.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    keyboards.forEach { k ->
+                                        key(k.descriptor) {
+                                            val sel = k.descriptor == activeKbd.descriptor
+                                            HoverBox(
+                                                Modifier.height(26.dp),
+                                                selected = sel,
+                                                radius = 7.dp,
+                                                onClick = { selectedKbdDesc = k.descriptor },
+                                            ) {
+                                                Label(
+                                                    k.label, 11.sp,
+                                                    if (sel) C.text else C.dim,
+                                                    if (sel) FontWeight.Medium else FontWeight.Normal,
+                                                    modifier = Modifier.padding(horizontal = 8.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            val (pinned, rest) = Keyboard.orderedLayouts(activeKbd, activeKbd.layoutDescriptor)
+                            if (pinned.isNotEmpty() || rest.isNotEmpty()) {
+                                Column(
+                                    Modifier.fillMaxWidth().heightIn(max = 180.dp).verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    val renderRow: @Composable (KeyboardLayoutOption) -> Unit = { opt ->
+                                        val isSelected = opt.descriptor == activeKbd.layoutDescriptor
+                                        HoverBox(
+                                            Modifier.fillMaxWidth().height(34.dp),
+                                            selected = isSelected,
+                                            radius = 9.dp,
+                                            onClick = {
+                                                if (desk.helper && Keyboard.helperSupported) {
+                                                    desk.selectKeyboardLayout(activeKbd, opt)
+                                                }
+                                            },
+                                        ) {
+                                            Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                Box(
+                                                    Modifier.size(7.dp).clip(RoundedCornerShape(4.dp))
+                                                        .background(if (isSelected) C.accent else Color.Transparent),
+                                                )
+                                                Spacer(Modifier.width(9.dp))
+                                                Label(
+                                                    opt.label, 12.sp,
+                                                    if (isSelected) C.text else C.dim,
+                                                    if (isSelected) FontWeight.Medium else FontWeight.Normal,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                val tag = opt.typeTag
+                                                if (tag.isNotEmpty() && !opt.label.contains(tag, ignoreCase = true)) {
+                                                    Label(tag, 10.sp, C.dim)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    pinned.forEach { opt -> key("p:${opt.descriptor}") { renderRow(opt) } }
+                                    if (pinned.isNotEmpty() && rest.isNotEmpty()) {
+                                        Box(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 3.dp).height(1.dp).background(Color(0x14FFFFFF)))
+                                    }
+                                    rest.forEach { opt -> key(opt.descriptor) { renderRow(opt) } }
+                                }
+                            } else if (desk.helper && Keyboard.helperSupported) {
+                                Label(
+                                    if (Keyboard.layoutsLoaded) "No keyboard layouts available." else "Loading layouts…",
+                                    11.sp, C.dim, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                )
+                            }
+                            if (!desk.helper) {
+                                Label("Helper offline — cannot change layout.", 11.sp, C.accent, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+                            } else if (!Keyboard.helperSupported) {
+                                Label("Restart the window helper to change layout.", 11.sp, C.accent, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+                            }
                         }
                     }
                 }
