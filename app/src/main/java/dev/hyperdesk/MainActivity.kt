@@ -10,6 +10,7 @@ import android.provider.Settings
 import android.view.Display
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.core.net.toUri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -660,7 +661,7 @@ class MainActivity : ComponentActivity() {
                     Label("HyperDesk ${BuildConfig.VERSION_NAME}", 12.sp, C.dim, modifier = Modifier.weight(1f))
                     HoverBox(Modifier.height(30.dp), onClick = {
                         try {
-                            startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/${BuildConfig.REPO}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                            startActivity(Intent(Intent.ACTION_VIEW, "https://github.com/${BuildConfig.REPO}".toUri()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                         } catch (_: Exception) {}
                     }) { Label("github.com/${BuildConfig.REPO}", 12.sp, C.dim, modifier = Modifier.padding(horizontal = 8.dp)) }
                 }
@@ -827,7 +828,7 @@ class MainActivity : ComponentActivity() {
                                     Bullet("HyperOS closes apps it thinks are idle. Lock HyperDesk in the recent-apps screen, and set its battery use to “No restrictions”.")
                                     Pill("Open HyperDesk's app settings") {
                                         try {
-                                            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:$packageName")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:$packageName".toUri()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                                         } catch (_: Exception) {}
                                     }
                                 }

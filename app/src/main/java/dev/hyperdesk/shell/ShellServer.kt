@@ -4,6 +4,7 @@ import android.graphics.Rect
 import android.net.LocalServerSocket
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
+import android.os.Environment
 import android.os.IBinder
 import android.os.Looper
 import android.view.InputDevice
@@ -308,8 +309,9 @@ object ShellServer {
     private fun shot(displayId: Int): String {
         val physical = (displayUniqueId(displayId) ?: throw IllegalStateException("no display")).substringAfter("local:")
         val name = "HyperDesk_" + java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date()) + ".png"
-        val path = "/sdcard/Pictures/Screenshots/$name"
-        sh("mkdir -p /sdcard/Pictures/Screenshots; screencap -d $physical -p $path; am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://$path >/dev/null 2>&1")
+        val dir = "${Environment.getExternalStorageDirectory().path}/Pictures/Screenshots"
+        val path = "$dir/$name"
+        sh("mkdir -p \"$dir\"; screencap -d $physical -p \"$path\"; am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d \"file://$path\" >/dev/null 2>&1")
         return path
     }
 

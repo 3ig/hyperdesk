@@ -2,17 +2,17 @@ package dev.hyperdesk
 
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.Drawable
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
+import androidx.core.graphics.createBitmap
 import kotlin.concurrent.thread
 
 class AppEntry(val pkg: String, val label: String, drawable: Drawable) {
-    val icon: ImageBitmap = Bitmap.createBitmap(144, 144, Bitmap.Config.ARGB_8888).also {
+    val icon: ImageBitmap = createBitmap(144, 144).also {
         drawable.setBounds(0, 0, 144, 144)
         drawable.draw(Canvas(it))
     }.asImageBitmap()

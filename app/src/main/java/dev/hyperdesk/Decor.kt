@@ -25,6 +25,8 @@ import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.scale
 import dev.hyperdesk.shell.ShellClient
 import dev.hyperdesk.shell.Task
 
@@ -442,10 +444,13 @@ class Decor(private val desk: Desk) {
                 MotionEvent.ACTION_UP -> {
                     val now = SystemClock.uptimeMillis()
                     when {
-                        pressed >= 0 -> if (button(e) == pressed) when (pressed) {
-                            0 -> desk.minimize(t)
-                            1 -> desk.toggleMaximize(t)
-                            2 -> desk.close(t)
+                        pressed >= 0 -> if (button(e) == pressed) {
+                            performClick()
+                            when (pressed) {
+                                0 -> desk.minimize(t)
+                                1 -> desk.toggleMaximize(t)
+                                2 -> desk.close(t)
+                            }
                         }
                         moved -> {
                             val target = snap ?: cur
@@ -457,7 +462,11 @@ class Decor(private val desk: Desk) {
                             desk.applyBounds(t, bodyOf(target))
                             relayout()
                         }
-                        now - lastUp < 350 -> desk.toggleMaximize(t)
+                        now - lastUp < 350 -> {
+                            performClick()
+                            desk.toggleMaximize(t)
+                        }
+                        else -> performClick()
                     }
                     lastUp = if (moved || pressed >= 0) 0 else now
                     moved = false
@@ -477,6 +486,8 @@ class Decor(private val desk: Desk) {
             }
             return true
         }
+
+        override fun performClick(): Boolean = super.performClick()
     }
 
     // ---- resizing (top window) ----
@@ -526,6 +537,8 @@ class Decor(private val desk: Desk) {
                         s.showProxy(cur, shot, label(t), icon(t), crop = true, naturalW = start.width(), naturalH = start.height() - barH)
                         holdAt(id, cur)
                         desk.applyBounds(t, bodyOf(cur))
+                    } else if (cur == start && e.actionMasked == MotionEvent.ACTION_UP) {
+                        v.performClick()
                     }
                     shot = null
                     relayout()
@@ -641,6 +654,8 @@ class StageView(ctx: Context, private val painter: BarPainter, private val barH:
     private val bmp = Paint(Paint.FILTER_BITMAP_FLAG)
     private val sizeText = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 13 * d; textAlign = Paint.Align.CENTER }
     private val f = RectF()
+    private val srcRect = Rect()
+    private val dstRect = RectF()
 
     fun reloadWallpaper() {
         ghostFill.color = (Prefs.accent and 0x00FFFFFF) or 0x24000000
@@ -748,12 +763,17 @@ class StageView(ctx: Context, private val painter: BarPainter, private val barH:
                 if (crop && naturalW > 0 && naturalH > 0) {
                     val w = minOf(naturalW.toFloat(), p.width())
                     val h = minOf(naturalH.toFloat(), p.bottom - top)
-                    val src = Rect(0, 0, (s.width * w / naturalW).toInt(), (s.height * h / naturalH).toInt())
-                    c.drawBitmap(s, src, RectF(p.left, top, p.left + w, top + h), bmp)
-                } else c.drawBitmap(s, null, RectF(p.left, top, p.right, p.bottom), bmp)
+                    srcRect.set(0, 0, (s.width * w / naturalW).toInt(), (s.height * h / naturalH).toInt())
+                    dstRect.set(p.left, top, p.left + w, top + h)
+                    c.drawBitmap(s, srcRect, dstRect, bmp)
+                } else {
+                    dstRect.set(p.left, top, p.right, p.bottom)
+                    c.drawBitmap(s, null, dstRect, bmp)
+                }
             } else icon?.let {
                 val z = 56 * d
-                c.drawBitmap(it, null, RectF(p.centerX() - z / 2, p.centerY() - z / 2, p.centerX() + z / 2, p.centerY() + z / 2), bmp)
+                dstRect.set(p.centerX() - z / 2, p.centerY() - z / 2, p.centerX() + z / 2, p.centerY() + z / 2)
+                c.drawBitmap(it, null, dstRect, bmp)
             }
             painter.draw(c, p.left, p.top, p.width(), barH.toFloat(), label, icon, false, 0f, -1)
             f.set(p)
@@ -788,7 +808,7 @@ object Wallpaper {
         var sample = 1
         while (bounds.outWidth / (sample * 2) >= w && bounds.outHeight / (sample * 2) >= h) sample *= 2
         val src = android.graphics.BitmapFactory.decodeFile(photo.path, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val out = createBitmap(w, h)
         val scale = maxOf(w / src.width.toFloat(), h / src.height.toFloat())
         val dw = src.width * scale
         val dh = src.height * scale
@@ -803,7 +823,7 @@ object Wallpaper {
         // Rendered at reduced size and scaled up: it is all smooth gradients.
         val sw = maxOf(1, w / 4)
         val sh = maxOf(1, h / 4)
-        val small = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888)
+        val small = createBitmap(sw, sh)
         val c = Canvas(small)
         val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG)
         fun base(a: Int, b: Int) {
@@ -820,6 +840,6 @@ object Wallpaper {
             3 -> { base(0xFF140B1E.toInt(), 0xFF06040A.toInt()); glow(0.15f, 0.15f, 0.5f, 0x66A855F7); glow(0.9f, 0.85f, 0.55f, 0x59EC4899); glow(0.5f, 0.6f, 0.35f, 0x263B82F6) }
             else -> { base(0xFF0B1020.toInt(), 0xFF05060A.toInt()); glow(0.22f, 0.95f, 0.55f, 0x59FF6900); glow(0.85f, 0.05f, 0.5f, 0x664A3AFF); glow(0.55f, 0.55f, 0.4f, 0x26147A8C) }
         }
-        return Bitmap.createScaledBitmap(small, w, h, true)
+        return small.scale(w, h)
     }
 }

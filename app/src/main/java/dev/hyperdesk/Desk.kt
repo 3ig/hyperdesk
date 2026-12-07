@@ -544,7 +544,7 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         Apps.load(svc)
         dismissPopup()
         hideQuick()
-        if (taskbarLeft) startMenu.show(dp(640), minOf(dp(700), deskArea.height() - dp(24)), Gravity.BOTTOM or Gravity.LEFT, dp(12), barH + dp(12))
+        if (taskbarLeft) startMenu.show(dp(640), minOf(dp(700), deskArea.height() - dp(24)), Gravity.BOTTOM or Gravity.START, dp(12), barH + dp(12))
         else startMenu.show(dp(640), minOf(dp(700), deskArea.height() - dp(24)), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL, 0, barH + dp(12))
         menuOpen = true
     }
@@ -605,7 +605,7 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         if (!Prefs.notifications) return
         ui.post {
             toastNotif = n
-            notifWin.show(dp(380), WindowManager.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.RIGHT, dp(16), dp(16))
+            notifWin.show(dp(380), WindowManager.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END, dp(16), dp(16))
             ui.removeCallbacks(hideNotif)
             ui.postDelayed(hideNotif, 5500)
         }
@@ -666,7 +666,7 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
 
     fun toggleQuick() = if (quickOpen) hideQuick() else {
         dismissPopup(); hideMenu()
-        quickWin.show(dp(340), WindowManager.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.RIGHT, dp(12), barH + dp(12))
+        quickWin.show(dp(340), WindowManager.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END, dp(12), barH + dp(12))
         quickOpen = true
     }
 
