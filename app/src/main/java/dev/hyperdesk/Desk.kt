@@ -45,6 +45,25 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         private set
     var panelOff by mutableStateOf(false)
         private set
+    private val phoneBlank = PhoneBlank(svc) { setPanel(true, userInitiated = true) }
+    private var panelHwOff = false
+    private var panelManuallyOn = false
+    private var panelOffUserInitiated = false
+    private val panelOffTask = Runnable {
+        if (stopped || !panelOff) return@Runnable
+        val notify = panelOffUserInitiated
+        ShellClient.request("panel", 0) { r ->
+            if (stopped || !panelOff) {
+                if (r == "hw" || r == "") ShellClient.request("panel", 2)
+                return@request
+            }
+            if (r == "hw" || r == "") {
+                panelHwOff = true
+            } else if (notify) {
+                toast("Phone screen blanked · double-tap phone to wake")
+            }
+        }
+    }
     var taskbarLeft by mutableStateOf(Prefs.taskbarLeft)
 
     // Exclusive full screen: one window covers the whole monitor, with no title bar and no taskbar.
@@ -88,6 +107,14 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
                         ?: Keyboard.layouts.firstOrNull { it.matches(query) }
                     if (kbd != null && opt != null) selectKeyboardLayout(kbd, opt)
                 }
+            }
+            "panel" -> when (a.getOrNull(1)) {
+                "on" -> setPanel(true, userInitiated = true)
+                "off" -> setPanel(false, userInitiated = true)
+            }
+            "vib" -> when (a.getOrNull(1)) {
+                "off" -> Vibration.suppress(svc)
+                "on" -> Vibration.restore()
             }
         }
     }
@@ -227,6 +254,7 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         applyScale()
         setMonitorIme(true)
         setDockDnd(true)
+        setSuppressVibration(true)
         startAudio()
         startKeyboards()
         refresh()
@@ -432,6 +460,7 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         ShellClient.request("mouse", id) { n ->
             if (offerTouchpad && n == "0" && Prefs.autoTouchpad && !touchpadOffered) {
                 touchpadOffered = true
+                if (panelOff) setPanel(true)
                 TouchpadActivity.open(svc)
             }
         }
@@ -449,6 +478,7 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         if (editable) {
             if (svc.hasHardwareKeyboard()) return
             keyboardFor = now
+            if (panelOff) setPanel(true)
             TouchpadActivity.showKeyboard(svc)
         } else if (clicked && now - keyboardFor > 600) {
             TouchpadActivity.hideKeyboard()
@@ -467,6 +497,12 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
     }
 
     fun applyDockDnd() = setDockDnd(Prefs.dockDnd).also { if (!Prefs.dockDnd) setDockDnd(false) }
+
+    private fun setSuppressVibration(docked: Boolean) {
+        if (docked && Prefs.suppressVibration) Vibration.suppress(svc) else Vibration.restore()
+    }
+
+    fun applySuppressVibration() = setSuppressVibration(!stopped && Prefs.suppressVibration)
 
     /** The system's own on-screen keyboard would open on the monitor itself; keep it off there while docked. */
     private fun setMonitorIme(hidden: Boolean) = ShellClient.request("imepolicy", id, if (hidden) 2 else 0)
@@ -498,9 +534,11 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         ShellClient.request("pointer_stop")
         setMonitorIme(false)
         setDockDnd(false)
+        setSuppressVibration(false)
         stopAudio()
         stopKeyboards()
-        if (panelOff) setPanel(true)
+        phoneBlank.hide()
+        if (panelOff || panelHwOff) setPanel(true)
     }
 
     /**
@@ -530,8 +568,9 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         ensureNotificationAccess()
         applyScale()
         setMonitorIme(true)
+        setSuppressVibration(true)
         bindMice(offerTouchpad = true)
-        if (Prefs.panelOff) setPanel(false)
+        if (Prefs.panelOff && !panelManuallyOn) setPanel(false)
         scheduleAudioSync(200)
         scheduleKeyboardSync(250)
         refresh()
@@ -717,8 +756,26 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         entries.getOrNull(n)?.let { onBarClick(it.pkg) }
     }
 
-    fun setPanel(on: Boolean) {
-        ShellClient.request("panel", if (on) 2 else 0) { r -> if (r != null) panelOff = !on }
+    fun setPanel(on: Boolean, userInitiated: Boolean = false) {
+        ui.removeCallbacks(panelOffTask)
+        if (on) {
+            if (userInitiated) panelManuallyOn = true
+            panelOff = false
+            phoneBlank.hide()
+            if (panelHwOff) {
+                panelHwOff = false
+                ShellClient.request("panel", 2)
+            }
+        } else {
+            panelManuallyOn = false
+            panelOffUserInitiated = userInitiated
+            panelOff = true
+            // Put the pure black overlay up first so its screenBrightness override settles before
+            // asking the helper to power the physical panel off (otherwise DisplayPowerController
+            // could immediately wake the panel back up).
+            phoneBlank.show()
+            ui.postDelayed(panelOffTask, 200)
+        }
     }
 
     fun menuFor(e: BarEntry): List<MenuItem> {
@@ -1060,6 +1117,21 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
     fun togglePin(pkg: String) {
         val p = Prefs.pinned
         Prefs.pinned = if (pkg in p) p - pkg else p + pkg
+        entries = computeEntries()
+    }
+
+    /** Move a visible pinned app to [toIndex] among the visible pinned apps, preserving uninstalled entries. */
+    fun movePinned(fromPkg: String, toIndex: Int) {
+        val all = Prefs.pinned
+        val visible = all.filter { Apps.get(ctx, it) != null }.toMutableList()
+        val from = visible.indexOf(fromPkg)
+        if (from < 0) return
+        val target = toIndex.coerceIn(0, visible.lastIndex)
+        if (target == from) return
+        visible.removeAt(from)
+        visible.add(target, fromPkg)
+        val hidden = all.filter { Apps.get(ctx, it) == null }
+        Prefs.pinned = visible + hidden
         entries = computeEntries()
     }
 }

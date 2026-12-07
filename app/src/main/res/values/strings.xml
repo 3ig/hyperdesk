@@ -5,4 +5,5 @@
     <string name="touchpad_helper_not_running">The window helper is not running. Start it in HyperDesk settings.</string>
     <string name="touchpad_instructions">Touchpad\n\nTap to click · double-tap and hold to drag\nTwo fingers to scroll · two-finger tap to right-click</string>
     <string name="touchpad_mouse_error">Could not create the virtual mouse.</string>
+    <string name="phone_blank_hint">Double-tap to wake phone screen</string>
 </resources>

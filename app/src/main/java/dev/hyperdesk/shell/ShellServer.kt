@@ -187,7 +187,7 @@ object ShellServer {
         "wmode" -> { wmode(a[1].toInt(), a[2].toInt(), Rect(a[3].toInt(), a[4].toInt(), a[5].toInt(), a[6].toInt())); "" }
         "hide" -> { hide(a[1].toInt(), a[2] == "1"); "" }
         "mouse" -> mouse(a[1].toInt())
-        "panel" -> { panel(a[1].toInt()); "" }
+        "panel" -> panel(a[1].toInt())
         "fixnav" -> fixNav()
         "display_release" -> { DesktopDisplay.release(); "" }
         "display_resize" -> { DesktopDisplay.resize(a[1].toInt(), a[2].toInt(), a[3].toInt()); "" }
@@ -423,21 +423,109 @@ object ShellServer {
 
     // ---- phone panel power (the monitor keeps running) ----
 
-    private fun panel(mode: Int) {
-        val unique = displayUniqueId(0) ?: throw IllegalStateException("no default display")
-        val physicalId = unique.substringAfter("local:").toLong()
+    private var panelViaDms = false
+
+    /**
+     * Load DisplayControl once and keep its ClassLoader alive: libandroid_servers.so registers JNI methods
+     * against the first ClassLoader that opens it, so creating a fresh ClassLoader per call breaks every call
+     * after the first with UnsatisfiedLinkError.
+     */
+    private val displayControl: Class<*> by lazy {
+        val cp = android.system.Os.getenv("SYSTEMSERVERCLASSPATH")?.takeIf { it.isNotEmpty() }
+            ?: "/system/framework/services.jar"
         val factory = Class.forName("com.android.internal.os.ClassLoaderFactory")
         val cl = factory.getDeclaredMethod(
             "createClassLoader", String::class.java, String::class.java, String::class.java,
-            ClassLoader::class.java, Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, String::class.java
-        ).invoke(null, "/system/framework/services.jar", null, null, ClassLoader.getSystemClassLoader(), 0, true, null) as ClassLoader
+            ClassLoader::class.java, Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, String::class.java,
+        ).invoke(null, cp, null, null, ClassLoader.getSystemClassLoader(), 0, true, null) as ClassLoader
         val dc = cl.loadClass("com.android.server.display.DisplayControl")
         val load = Runtime::class.java.getDeclaredMethod("loadLibrary0", Class::class.java, String::class.java)
         load.isAccessible = true
-        try { load.invoke(Runtime.getRuntime(), dc, "android_servers") } catch (_: Throwable) {}
-        val token = dc.getMethod("getPhysicalDisplayToken", Long::class.javaPrimitiveType).invoke(null, physicalId) as IBinder
+        load.invoke(Runtime.getRuntime(), dc, "android_servers")
+        dc
+    }
+
+    private fun setSurfacePowerMode(physicalId: Long, mode: Int): Boolean = try {
+        val token = displayControl.getMethod("getPhysicalDisplayToken", Long::class.javaPrimitiveType)
+            .invoke(null, physicalId) as? IBinder ?: return false
         Class.forName("android.view.SurfaceControl")
-            .getMethod("setDisplayPowerMode", IBinder::class.java, Int::class.javaPrimitiveType).invoke(null, token, mode)
+            .getMethod("setDisplayPowerMode", IBinder::class.java, Int::class.javaPrimitiveType)
+            .invoke(null, token, mode)
+        true
+    } catch (t: Throwable) {
+        val c = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+        System.err.println("setSurfacePowerMode($mode): $c")
+        false
+    }
+
+    private fun requestDisplayPower(mode: Int): Boolean = try {
+        val g = Class.forName("android.hardware.display.DisplayManagerGlobal").getMethod("getInstance").invoke(null)
+        // Android 15 QPR2+ / 16 / 17: requestDisplayPower(int displayId, int state)
+        // Display.STATE_OFF = 1, Display.STATE_UNKNOWN = 0 (reset to expected power state).
+        val intMethod = g.javaClass.methods.firstOrNull {
+            it.name == "requestDisplayPower" &&
+                it.parameterTypes.contentEquals(arrayOf(Int::class.javaPrimitiveType, Int::class.javaPrimitiveType))
+        }
+        val boolMethod = if (intMethod == null) {
+            g.javaClass.methods.firstOrNull {
+                it.name == "requestDisplayPower" &&
+                    it.parameterTypes.contentEquals(arrayOf(Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType))
+            }
+        } else null
+        when {
+            intMethod != null -> intMethod.invoke(g, 0, if (mode == 0) 1 else 0) as? Boolean ?: false
+            boolMethod != null -> boolMethod.invoke(g, 0, mode != 0) as? Boolean ?: false
+            else -> false
+        }
+    } catch (t: Throwable) {
+        val c = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+        System.err.println("requestDisplayPower($mode): $c")
+        false
+    }
+
+    private fun panelPowerMode(physicalId: Long): String? {
+        val out = sh("dumpsys SurfaceFlinger | grep -E '^Display |powerMode='")
+        var inBlock = false
+        for (line in out.lines()) {
+            val trimmed = line.trim()
+            if (trimmed == "Display $physicalId") {
+                inBlock = true
+            } else if (inBlock) {
+                val m = Regex("powerMode=(\\S+)").find(trimmed)
+                if (m != null) return m.groupValues[1]
+                if (trimmed.startsWith("Display ")) inBlock = false
+            }
+        }
+        return null
+    }
+
+    /**
+     * Powers the phone's built-in display off (mode 0) or restores it (mode != 0).
+     * Returns "hw" when the panel is confirmed off in SurfaceFlinger, "fallback" when hardware power-off
+     * is rejected or ignored (the app then relies on its OLED blackout overlay), or "ok" on restore.
+     */
+    private fun panel(mode: Int): String {
+        val unique = displayUniqueId(0) ?: throw IllegalStateException("no default display")
+        val physicalId = unique.substringAfter("local:").toLong()
+        if (mode != 0) {
+            if (panelViaDms) {
+                requestDisplayPower(mode)
+                panelViaDms = false
+            }
+            setSurfacePowerMode(physicalId, mode)
+            return "ok"
+        }
+        if (setSurfacePowerMode(physicalId, 0) && panelPowerMode(physicalId).equals("Off", ignoreCase = true)) {
+            panelViaDms = false
+            return "hw"
+        }
+        if (requestDisplayPower(0) && panelPowerMode(physicalId).equals("Off", ignoreCase = true)) {
+            panelViaDms = true
+            return "hw"
+        }
+        // If SurfaceFlinger already reported Off before either call failed, accept it as hw off.
+        if (panelPowerMode(physicalId).equals("Off", ignoreCase = true)) return "hw"
+        return "fallback"
     }
 
     /**

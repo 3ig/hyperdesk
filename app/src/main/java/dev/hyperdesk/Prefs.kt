@@ -95,6 +95,16 @@ object Prefs {
         get() = sp.getBoolean("dndManaged", false)
         set(v) = sp.edit { putBoolean("dndManaged", v) }
 
+    /** Suppress phone vibrations while a monitor is connected. */
+    var suppressVibration: Boolean
+        get() = sp.getBoolean("suppressVibration", true)
+        set(v) = sp.edit { putBoolean("suppressVibration", v) }
+
+    /** Vibration settings snapshot as they were before desktop mode silenced them ("" = nothing to restore). */
+    var vibSaved: String
+        get() = sp.getString("vibSaved", "") ?: ""
+        set(v) = sp.edit { putString("vibSaved", v) }
+
     /** Automatically route media to a connected USB audio interface or headset while docked. */
     var preferUsbAudio: Boolean
         get() = sp.getBoolean("preferUsbAudio", true)

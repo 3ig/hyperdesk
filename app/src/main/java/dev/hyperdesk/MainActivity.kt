@@ -193,6 +193,7 @@ class MainActivity : ComponentActivity() {
         var accent by remember { mutableStateOf(Prefs.accent) }
         var taskbarLeft by remember { mutableStateOf(Prefs.taskbarLeft) }
         var dockDnd by remember { mutableStateOf(Prefs.dockDnd) }
+        var suppressVibration by remember { mutableStateOf(Prefs.suppressVibration) }
         var preferUsbAudio by remember { mutableStateOf(Prefs.preferUsbAudio) }
         var usbRoutingOff by remember { mutableStateOf(Audio.usbRoutingDisabled(this)) }
         var photoVersion by remember { mutableStateOf(0) }
@@ -623,6 +624,10 @@ class MainActivity : ComponentActivity() {
                         dockDnd = it; Prefs.dockDnd = it
                         DeskService.instance?.desk?.applyDockDnd()
                     }
+                    Toggle("Suppress phone vibrations", "Turns off phone vibrations while docked and restores your settings when you unplug.", suppressVibration) {
+                        suppressVibration = it; Prefs.suppressVibration = it
+                        DeskService.instance?.desk?.applySuppressVibration()
+                    }
                     Toggle("Show notifications on the monitor", "A card in the top right corner when one arrives, and a list in quick settings.", notifications) {
                         notifications = it; Prefs.notifications = it
                     }
@@ -630,8 +635,9 @@ class MainActivity : ComponentActivity() {
                         autoMouse = it; Prefs.autoMouse = it
                         ShellClient.request("mouse", if (it) Sys.monitor(this@MainActivity)?.displayId ?: -1 else -1)
                     }
-                    Toggle("Turn the phone screen off when docked", "The monitor stays on. Press the power button to bring the phone screen back.", panelOff) {
+                    Toggle("Turn the phone screen off when docked", "The monitor stays on. Uses a pure black screen if the panel stays powered on; double-tap the phone or press power to wake.", panelOff) {
                         panelOff = it; Prefs.panelOff = it
+                        DeskService.instance?.desk?.setPanel(!it, userInitiated = true)
                     }
                 }
 
@@ -655,6 +661,7 @@ class MainActivity : ComponentActivity() {
                     Shortcut("Right-click title", "Window menu with every snap layout")
                     Shortcut("Right-click icon", "Window and pin options")
                     Shortcut("Middle-click icon", "Close the app's windows")
+                    Shortcut("Drag pinned icon", "Reorder pinned apps on the taskbar")
                 }
 
                 Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {

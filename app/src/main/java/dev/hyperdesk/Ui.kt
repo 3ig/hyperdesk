@@ -42,6 +42,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,9 +86,13 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.zIndex
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
@@ -261,6 +266,21 @@ fun HoverBox(
 
 @Composable
 fun TaskbarContent(desk: Desk) {
+    val slotPx = with(LocalDensity.current) { 50.dp.toPx() }
+    val pinnedCount = desk.entries.count { it.pinned }
+    var dragPkg by remember { mutableStateOf<String?>(null) }
+    var dragFromIdx by remember { mutableStateOf(-1) }
+    var dragDeltaX by remember { mutableStateOf(0f) }
+
+    if (dragPkg != null && (pinnedCount < 2 || desk.entries.getOrNull(dragFromIdx)?.let { it.pkg == dragPkg && it.pinned } != true)) {
+        dragPkg = null
+        dragFromIdx = -1
+        dragDeltaX = 0f
+    }
+    val dragTargetIdx = if (dragPkg != null) {
+        (dragFromIdx + (dragDeltaX / slotPx).roundToInt()).coerceIn(0, pinnedCount - 1)
+    } else -1
+
     Box(Modifier.fillMaxSize().background(C.bar)) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x1FFFFFFF)))
         // Start button and apps sit in the middle of the screen; the tray stays on the right.
@@ -271,8 +291,52 @@ fun TaskbarContent(desk: Desk) {
         ) {
             HoverBox(Modifier.size(46.dp, 40.dp), selected = desk.menuOpen, onClick = { desk.toggleMenu() }) { StartGlyph() }
             Spacer(Modifier.width(6.dp))
-            Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-                desk.entries.forEach { e -> key(e.pkg) { AppButton(desk, e) } }
+            Row(
+                Modifier.horizontalScroll(rememberScrollState(), enabled = dragPkg == null),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                desk.entries.forEachIndexed { idx, e ->
+                    key(e.pkg) {
+                        val isDragging = dragPkg == e.pkg
+                        val targetShift = when {
+                            dragPkg == null || !e.pinned || isDragging -> 0f
+                            dragFromIdx < dragTargetIdx && idx in (dragFromIdx + 1)..dragTargetIdx -> -slotPx
+                            dragFromIdx > dragTargetIdx && idx in dragTargetIdx until dragFromIdx -> slotPx
+                            else -> 0f
+                        }
+                        AppButton(
+                            desk = desk,
+                            e = e,
+                            index = idx,
+                            pinnedCount = pinnedCount,
+                            isDragging = isDragging,
+                            isAnyDragging = dragPkg != null,
+                            dragOffsetX = if (isDragging) dragDeltaX else 0f,
+                            targetShift = targetShift,
+                            onDragStart = { startIdx ->
+                                dragPkg = e.pkg
+                                dragFromIdx = startIdx
+                                dragDeltaX = 0f
+                            },
+                            onDrag = { dx ->
+                                val minDx = -dragFromIdx * slotPx
+                                val maxDx = (pinnedCount - 1 - dragFromIdx) * slotPx
+                                dragDeltaX = dx.coerceIn(minDx, maxDx)
+                            },
+                            onDragEnd = { commit ->
+                                val pkg = dragPkg
+                                val from = dragFromIdx
+                                val to = dragTargetIdx
+                                dragPkg = null
+                                dragFromIdx = -1
+                                dragDeltaX = 0f
+                                if (commit && pkg != null && to >= 0 && to != from) {
+                                    desk.movePinned(pkg, to)
+                                }
+                            },
+                        )
+                    }
+                }
             }
         }
     }
@@ -303,24 +367,154 @@ fun TaskbarContent(desk: Desk) {
 }
 
 @Composable
-private fun AppButton(desk: Desk, e: BarEntry) {
+private fun AppButton(
+    desk: Desk,
+    e: BarEntry,
+    index: Int,
+    pinnedCount: Int,
+    isDragging: Boolean,
+    isAnyDragging: Boolean,
+    dragOffsetX: Float,
+    targetShift: Float,
+    onDragStart: (Int) -> Unit,
+    onDrag: (Float) -> Unit,
+    onDragEnd: (Boolean) -> Unit,
+) {
     val app = Apps.get(desk.ctx, e.pkg) ?: return
     var x by remember { mutableStateOf(0) }
-    var hovered by remember { mutableStateOf(false) }
-    LaunchedEffect(hovered) {
-        if (hovered) { delay(450); desk.showTip(x, app.label, if (e.running) e.pkg else null) } else desk.hideTip()
+    val src = remember { MutableInteractionSource() }
+    val hovered by src.collectIsHoveredAsState()
+    LaunchedEffect(hovered, isAnyDragging) {
+        if (hovered && !isAnyDragging) {
+            delay(450)
+            desk.showTip(x, app.label, if (e.running) e.pkg else null)
+        } else {
+            desk.hideTip()
+        }
     }
+    val shift = remember { Animatable(0f) }
+    LaunchedEffect(targetShift, isAnyDragging) {
+        if (!isAnyDragging) shift.snapTo(0f)
+        else shift.animateTo(targetShift, spring(stiffness = 600f, dampingRatio = 0.85f))
+    }
+
+    val curEntry by rememberUpdatedState(e)
+    val curIndex by rememberUpdatedState(index)
+    val curPinnedCount by rememberUpdatedState(pinnedCount)
+    val curOnDragStart by rememberUpdatedState(onDragStart)
+    val curOnDrag by rememberUpdatedState(onDrag)
+    val curOnDragEnd by rememberUpdatedState(onDragEnd)
+
     val indicator by animateDpAsState(if (e.focused) 18.dp else if (e.running) 6.dp else 0.dp, label = "indicator")
-    HoverBox(
-        Modifier.padding(horizontal = 2.dp).size(46.dp, 42.dp).onGloballyPositioned { x = it.positionInWindow().x.toInt() },
-        selected = e.focused,
-        onSecondary = { desk.showPopup(x, desk.menuFor(e)) },
-        onTertiary = { desk.closeApp(e.pkg) },
-        onHover = { h -> hovered = h },
-        onClick = { desk.dismissPopup(); desk.hideTip(); desk.onBarClick(e.pkg) },
+    val lift by animateFloatAsState(
+        if (isDragging) 1.5f else if (hovered && !isAnyDragging) 1f else 0f,
+        spring(dampingRatio = 0.6f, stiffness = 500f),
+        label = "lift",
+    )
+
+    // Keep pointerInput before graphicsLayer so drag deltas stay in untranslated layout coordinates.
+    Box(
+        Modifier
+            .zIndex(if (isDragging) 1f else 0f)
+            .onGloballyPositioned { x = it.positionInWindow().x.toInt() }
+            .hoverable(src)
+            .pointerInput(e.pkg) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val secondary = currentEvent.buttons.isSecondaryPressed
+                    val tertiary = currentEvent.buttons.isTertiaryPressed
+                    if (secondary || tertiary) {
+                        waitForUpOrCancellation()
+                        if (tertiary) desk.closeApp(curEntry.pkg)
+                        else desk.showPopup(x, desk.menuFor(curEntry))
+                        return@awaitEachGesture
+                    }
+                    val pointerId = down.id
+                    val startX = down.position.x
+                    val slop = minOf(viewConfiguration.touchSlop, 8.dp.toPx())
+                    val startTime = android.os.SystemClock.uptimeMillis()
+                    val longPressMs = viewConfiguration.longPressTimeoutMillis
+                    var dragging = false
+                    var up = false
+                    var cancelled = false
+
+                    while (!dragging && !up && !cancelled) {
+                        val remaining = longPressMs - (android.os.SystemClock.uptimeMillis() - startTime)
+                        val event = if (remaining > 0L) withTimeoutOrNull(remaining) { awaitPointerEvent() } else null
+                        if (event == null) {
+                            desk.showPopup(x, desk.menuFor(curEntry))
+                            waitForUpOrCancellation()
+                            return@awaitEachGesture
+                        }
+                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                        val canDrag = curEntry.pinned && curPinnedCount > 1
+                        if (!change.pressed) {
+                            if (!change.isConsumed) up = true else cancelled = true
+                        } else if (canDrag && abs(change.position.x - startX) > slop) {
+                            dragging = true
+                            change.consume()
+                            desk.dismissPopup()
+                            desk.hideTip()
+                            curOnDragStart(curIndex)
+                            curOnDrag(change.position.x - startX)
+                        } else if (!canDrag && (
+                            change.position.x < 0f || change.position.x > size.width ||
+                                change.position.y < 0f || change.position.y > size.height
+                            )
+                        ) {
+                            cancelled = true
+                        }
+                    }
+
+                    if (up) {
+                        desk.dismissPopup()
+                        desk.hideTip()
+                        desk.onBarClick(curEntry.pkg)
+                        return@awaitEachGesture
+                    }
+
+                    if (dragging) {
+                        var committed = false
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                if (!change.pressed) {
+                                    change.consume()
+                                    committed = true
+                                    break
+                                }
+                                change.consume()
+                                curOnDrag(change.position.x - startX)
+                            }
+                        } finally {
+                            curOnDragEnd(committed)
+                        }
+                    }
+                }
+            }
+            .graphicsLayer {
+                translationX = when {
+                    isDragging -> dragOffsetX
+                    isAnyDragging -> shift.value
+                    else -> 0f
+                }
+            }
+            .padding(horizontal = 2.dp)
+            .size(46.dp, 42.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (isDragging || e.focused) C.active else if (hovered && !isAnyDragging) C.hover else Color.Transparent),
+        contentAlignment = Alignment.Center,
     ) {
-        val lift by animateFloatAsState(if (hovered) 1f else 0f, spring(dampingRatio = 0.6f, stiffness = 500f), label = "lift")
-        Image(app.icon, app.label, Modifier.size(30.dp).graphicsLayer { translationY = -2.dp.toPx() * lift; scaleX = 1f + 0.08f * lift; scaleY = 1f + 0.08f * lift })
+        Image(
+            app.icon,
+            app.label,
+            Modifier.size(30.dp).graphicsLayer {
+                translationY = -2.dp.toPx() * lift
+                scaleX = 1f + 0.08f * lift
+                scaleY = 1f + 0.08f * lift
+            },
+        )
         Box(Modifier.fillMaxSize().padding(bottom = 2.dp), contentAlignment = Alignment.BottomCenter) {
             Box(Modifier.size(indicator, 3.dp).clip(RoundedCornerShape(2.dp)).background(if (e.focused) C.accent else C.dim))
         }
@@ -672,7 +866,7 @@ fun QuickPanelContent(desk: Desk) {
         ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
     }
     val shape = RoundedCornerShape(20.dp)
-    val maxPanelH = with(androidx.compose.ui.platform.LocalDensity.current) {
+    val maxPanelH = with(LocalDensity.current) {
         (desk.deskArea.height() - desk.dp(24)).coerceAtLeast(desk.dp(240)).toDp()
     }
     Appear(TransformOrigin(1f, 1f)) {
@@ -703,7 +897,7 @@ fun QuickPanelContent(desk: Desk) {
                     }
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Tile(Modifier.weight(1f), Icon.Phone, "Phone screen", !desk.panelOff) { desk.setPanel(desk.panelOff) }
+                    Tile(Modifier.weight(1f), Icon.Phone, "Phone screen", !desk.panelOff) { desk.setPanel(desk.panelOff, userInitiated = true) }
                     Tile(Modifier.weight(1f), Icon.Camera, "Screenshot", false) { desk.screenshot() }
                 }
             }

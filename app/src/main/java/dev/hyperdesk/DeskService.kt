@@ -27,7 +27,11 @@ class DeskService : AccessibilityService(), DisplayManager.DisplayListener {
         }
     }
 
-    private val onHelper: () -> Unit = { bridge?.onHelperConnected(); desk?.onHelperConnected() }
+    private val onHelper: () -> Unit = {
+        bridge?.onHelperConnected()
+        val d = desk
+        if (d != null) d.onHelperConnected() else Vibration.restore()
+    }
     private val refresh = Runnable { desk?.refresh() }
     private val tick = object : Runnable {
         override fun run() {
@@ -102,6 +106,8 @@ class DeskService : AccessibilityService(), DisplayManager.DisplayListener {
             } catch (e: Exception) {
                 android.util.Log.e("HyperDesk", "failed to start desk", e)
             }
+        } else {
+            Vibration.restore()
         }
     }
 
