@@ -345,10 +345,11 @@ class MainActivity : ComponentActivity() {
 
                 Card("Wallpaper") {
                     val previews = remember { Wallpaper.names.indices.map { Wallpaper.render(480, 200, it).asImageBitmap() } }
+                    val shape = RoundedCornerShape(12.dp)
+                    val photoSelected = wallpaper == -1 && photoPreview != null
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Wallpaper.names.forEachIndexed { i, name ->
-                            val sel = wallpaper == i
-                            val shape = RoundedCornerShape(12.dp)
+                            val sel = wallpaper == i || (i == 0 && wallpaper == -1 && photoPreview == null)
                             Column(
                                 Modifier.weight(1f).mouseClick {
                                     wallpaper = i
@@ -365,6 +366,38 @@ class MainActivity : ComponentActivity() {
                                 )
                                 Label(name, 12.sp, if (sel) C.text else C.dim, if (sel) FontWeight.Medium else FontWeight.Normal)
                             }
+                        }
+                    }
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x14FFFFFF)))
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Column(
+                            Modifier.width(140.dp).mouseClick {
+                                if (photoPreview != null && wallpaper != -1) {
+                                    wallpaper = -1
+                                    Prefs.wallpaper = -1
+                                    DeskService.instance?.desk?.decor?.reloadWallpaper()
+                                } else {
+                                    pickPhoto.launch("image/*")
+                                }
+                            },
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Box(
+                                Modifier.fillMaxWidth().aspectRatio(2.4f).clip(shape).background(C.field)
+                                    .border(2.dp, if (photoSelected) C.accent else C.stroke, shape),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (photoPreview != null) Image(photoPreview, null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
+                                else Label("Your photo", 12.sp, C.dim)
+                            }
+                            if (photoPreview != null) {
+                                Label("Your photo", 12.sp, if (photoSelected) C.text else C.dim, if (photoSelected) FontWeight.Medium else FontWeight.Normal)
+                            }
+                        }
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Label("Use your own picture as the wallpaper", 15.sp, C.text, maxLines = 2)
+                            Pill(if (photoPreview != null) "Choose another photo" else "Choose a photo") { pickPhoto.launch("image/*") }
                         }
                     }
                 }
@@ -584,20 +617,6 @@ class MainActivity : ComponentActivity() {
                 }
 
                 Card("Look") {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        val shape = RoundedCornerShape(12.dp)
-                        Box(Modifier.width(150.dp).aspectRatio(2.4f).clip(shape).background(C.field).border(2.dp, if (wallpaper == -1) C.accent else C.stroke, shape)
-                            .mouseClick { if (photoPreview != null && wallpaper != -1) { wallpaper = -1; Prefs.wallpaper = -1; DeskService.instance?.desk?.decor?.reloadWallpaper() } else pickPhoto.launch("image/*") },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            if (photoPreview != null) Image(photoPreview, null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
-                            else Label("Your photo", 12.sp, C.dim)
-                        }
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Label("Use your own picture as the wallpaper", 15.sp, C.text, maxLines = 2)
-                            Pill(if (photoPreview != null) "Choose another photo" else "Choose a photo") { pickPhoto.launch("image/*") }
-                        }
-                    }
                     Label("Accent colour", 15.sp, C.text)
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         C.accents.forEach { a ->

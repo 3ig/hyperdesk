@@ -32,10 +32,10 @@ class OverlayWindow(
         override val savedStateRegistry: SavedStateRegistry get() = controller.savedStateRegistry
     }
 
-    private class OutsideTouchContainer(ctx: Context, private val onOutside: () -> Unit) : FrameLayout(ctx) {
+    private class OutsideTouchContainer(ctx: Context, private val onOutside: (Long) -> Unit) : FrameLayout(ctx) {
         override fun onTouchEvent(e: MotionEvent): Boolean {
             if (e.action == MotionEvent.ACTION_OUTSIDE) {
-                onOutside.invoke()
+                onOutside.invoke(e.eventTime)
                 performClick()
                 return true
             }
@@ -50,6 +50,14 @@ class OverlayWindow(
 
     val showing get() = view != null
 
+    /** `MotionEvent.eventTime` of the last `ACTION_OUTSIDE` received by this window. */
+    var lastOutsideEventTime: Long = -1L
+        private set
+
+    /** True if this window was dismissed by the pointer-down gesture at [downTime]. */
+    fun dismissedBy(downTime: Long): Boolean =
+        downTime != -1L && lastOutsideEventTime == downTime
+
     fun show(width: Int, height: Int, gravity: Int, x: Int, y: Int, keepScreenOn: Boolean = false) {
         if (view != null) return
         val o = Owner()
@@ -60,7 +68,10 @@ class OverlayWindow(
         v.setViewTreeSavedStateRegistryOwner(o)
         v.setContent { DeskTheme { content() } }
         val root: View = if (onOutside != null) {
-            OutsideTouchContainer(desk.ctx, onOutside).apply {
+            OutsideTouchContainer(desk.ctx) { time ->
+                lastOutsideEventTime = time
+                onOutside.invoke()
+            }.apply {
                 setViewTreeLifecycleOwner(o)
                 setViewTreeSavedStateRegistryOwner(o)
                 addView(
@@ -90,6 +101,7 @@ class OverlayWindow(
         lp.title = "HyperDesk"
         try {
             desk.wm.addView(root, lp)
+            lastOutsideEventTime = -1L
             view = root
             owner = o
         } catch (e: Exception) {

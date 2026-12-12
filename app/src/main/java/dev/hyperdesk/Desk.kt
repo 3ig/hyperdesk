@@ -590,7 +590,10 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         refresh()
     }
 
-    fun toggleMenu() = if (menuOpen) hideMenu() else showMenu()
+    fun toggleMenu(downTime: Long = -1L) {
+        if (menuOpen) hideMenu()
+        else if (!startMenu.dismissedBy(downTime)) showMenu()
+    }
 
     fun showMenu() {
         // Cheap safety net in case an install was missed (the menu updates in place when the list arrives).
@@ -717,10 +720,13 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         }
     }
 
-    fun toggleQuick() = if (quickOpen) hideQuick() else {
-        dismissPopup(); hideMenu()
-        quickWin.show(dp(340), WindowManager.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END, dp(12), barH + dp(12))
-        quickOpen = true
+    fun toggleQuick(downTime: Long = -1L) {
+        if (quickOpen) hideQuick()
+        else if (!quickWin.dismissedBy(downTime)) {
+            dismissPopup(); hideMenu()
+            quickWin.show(dp(340), WindowManager.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END, dp(12), barH + dp(12))
+            quickOpen = true
+        }
     }
 
     fun hideQuick() {

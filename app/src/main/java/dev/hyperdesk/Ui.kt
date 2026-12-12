@@ -225,11 +225,23 @@ fun Label(
     maxLines = maxLines, overflow = TextOverflow.Ellipsis,
 )
 
+/** Primary click (passing the pointer-down `uptimeMillis`), right-click (or long-press), and middle-click. */
+fun Modifier.mouseClickAt(onSecondary: (() -> Unit)? = null, onTertiary: (() -> Unit)? = null, onClick: (Long) -> Unit): Modifier =
+    mouseClickImpl(onClick, onSecondary, onTertiary, onClick)
+
 /** Primary click, right-click (or long-press) as the secondary action, and middle-click as a third. */
 fun Modifier.mouseClick(onSecondary: (() -> Unit)? = null, onTertiary: (() -> Unit)? = null, onClick: () -> Unit): Modifier =
-    pointerInput(onClick, onSecondary, onTertiary) {
+    mouseClickImpl(onClick, onSecondary, onTertiary) { onClick() }
+
+private fun Modifier.mouseClickImpl(
+    key: Any,
+    onSecondary: (() -> Unit)?,
+    onTertiary: (() -> Unit)?,
+    onClick: (Long) -> Unit,
+): Modifier =
+    pointerInput(key, onSecondary, onTertiary) {
         awaitEachGesture {
-            awaitFirstDown(requireUnconsumed = false)
+            val down = awaitFirstDown(requireUnconsumed = false)
             val secondary = currentEvent.buttons.isSecondaryPressed
             val tertiary = currentEvent.buttons.isTertiaryPressed
             var timedOut = false
@@ -238,7 +250,7 @@ fun Modifier.mouseClick(onSecondary: (() -> Unit)? = null, onTertiary: (() -> Un
             when {
                 tertiary && onTertiary != null -> onTertiary()
                 (secondary || timedOut) && onSecondary != null -> onSecondary()
-                up != null -> onClick()
+                up != null -> onClick(down.uptimeMillis)
             }
         }
     }
@@ -248,6 +260,13 @@ fun HoverBox(
     modifier: Modifier = Modifier, selected: Boolean = false, radius: Dp = 10.dp,
     onSecondary: (() -> Unit)? = null, onTertiary: (() -> Unit)? = null, onHover: ((Boolean) -> Unit)? = null,
     onClick: () -> Unit, content: @Composable () -> Unit,
+) = HoverBox(modifier, selected, radius, onSecondary, onTertiary, onHover, onClickAt = remember(onClick) { { onClick() } }, content = content)
+
+@Composable
+fun HoverBox(
+    modifier: Modifier = Modifier, selected: Boolean = false, radius: Dp = 10.dp,
+    onSecondary: (() -> Unit)? = null, onTertiary: (() -> Unit)? = null, onHover: ((Boolean) -> Unit)? = null,
+    onClickAt: (Long) -> Unit, content: @Composable () -> Unit,
 ) {
     val src = remember { MutableInteractionSource() }
     val hovered by src.collectIsHoveredAsState()
@@ -257,7 +276,7 @@ fun HoverBox(
             .clip(RoundedCornerShape(radius))
             .background(if (selected) C.active else if (hovered) C.hover else Color.Transparent)
             .hoverable(src)
-            .mouseClick(onSecondary, onTertiary, onClick),
+            .mouseClickAt(onSecondary, onTertiary, onClickAt),
         contentAlignment = Alignment.Center,
     ) { content() }
 }
@@ -289,7 +308,7 @@ fun TaskbarContent(desk: Desk) {
             horizontalArrangement = if (desk.taskbarLeft) Arrangement.Start else Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            HoverBox(Modifier.size(46.dp, 40.dp), selected = desk.menuOpen, onClick = { desk.toggleMenu() }) { StartGlyph() }
+            HoverBox(Modifier.size(46.dp, 40.dp), selected = desk.menuOpen, onClickAt = { desk.toggleMenu(it) }) { StartGlyph() }
             Spacer(Modifier.width(6.dp))
             Row(
                 Modifier.horizontalScroll(rememberScrollState(), enabled = dragPkg == null),
@@ -354,7 +373,7 @@ fun TaskbarContent(desk: Desk) {
         HoverBox(Modifier.size(40.dp), onClick = { desk.back() }) { BackGlyph() }
         HoverBox(Modifier.size(40.dp), onClick = { desk.showDesktop() }) { DesktopGlyph() }
         Spacer(Modifier.width(2.dp))
-        HoverBox(Modifier.height(40.dp), selected = desk.quickOpen, onClick = { desk.toggleQuick() }) {
+        HoverBox(Modifier.height(40.dp), selected = desk.quickOpen, onClickAt = { desk.toggleQuick(it) }) {
             Row(Modifier.padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (Notifs.list.isNotEmpty()) {
                     Box(Modifier.size(7.dp).clip(RoundedCornerShape(4.dp)).background(C.accent))
