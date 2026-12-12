@@ -44,6 +44,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -51,13 +52,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.hyperdesk.shell.ShellClient
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
@@ -138,22 +142,49 @@ class MainActivity : ComponentActivity() {
             askNotifications.launch(android.Manifest.permission.POST_NOTIFICATIONS)
         }
     }
-    private var onPhotoPicked: (() -> Unit)? = null
+    private var wallpaper by mutableIntStateOf(0)
+    private var photoVersion by mutableIntStateOf(0)
+    private var photoBusy by mutableStateOf(false)
+    private var photoError by mutableStateOf("")
     private val pickPhoto = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
-            try {
-                contentResolver.openInputStream(uri)?.use { input -> Wallpaper.photo.outputStream().use { input.copyTo(it) } }
-                Prefs.wallpaper = -1
-                DeskService.instance?.desk?.decor?.reloadWallpaper()
-                onPhotoPicked?.invoke()
-            } catch (_: Exception) {
+            photoBusy = true
+            photoError = ""
+            val cr = applicationContext.contentResolver
+            Wallpaper.executor.execute {
+                val ok = Wallpaper.importPhoto(cr, uri)
+                if (ok) {
+                    Prefs.wallpaper = -1
+                    DeskService.instance?.desk?.decor?.reloadWallpaper()
+                }
+                runOnUiThread {
+                    photoBusy = false
+                    if (ok) {
+                        wallpaper = -1
+                        photoVersion++
+                        photoError = ""
+                    } else {
+                        photoError = "Could not load that image. Choose a JPEG, PNG, WebP or HEIF photo."
+                    }
+                }
             }
+        }
+    }
+
+    private fun launchPhotoPicker() {
+        if (photoBusy) return
+        photoError = ""
+        try {
+            pickPhoto.launch("image/*")
+        } catch (_: Exception) {
+            photoError = "No photo picker is available on this device."
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Prefs.init(this)
+        wallpaper = Prefs.wallpaper
         window.decorView.postDelayed({ Sys.ensureServiceBound(this) }, 2500)
         // Someone who already has everything working does not need the guide.
         if (!Prefs.onboarded && Sys.canWrite(this) && Sys.flagsOn(this) && Sys.serviceOn(this) && ShellClient.connected) Prefs.onboarded = true
@@ -188,7 +219,6 @@ class MainActivity : ComponentActivity() {
         var monitor by remember { mutableStateOf<String?>(null) }
         var autoMouse by remember { mutableStateOf(Prefs.autoMouse) }
         var panelOff by remember { mutableStateOf(Prefs.panelOff) }
-        var wallpaper by remember { mutableStateOf(Prefs.wallpaper) }
         var scale by remember { mutableStateOf(Prefs.scale) }
         var accent by remember { mutableStateOf(Prefs.accent) }
         var taskbarLeft by remember { mutableStateOf(Prefs.taskbarLeft) }
@@ -196,9 +226,12 @@ class MainActivity : ComponentActivity() {
         var suppressVibration by remember { mutableStateOf(Prefs.suppressVibration) }
         var preferUsbAudio by remember { mutableStateOf(Prefs.preferUsbAudio) }
         var usbRoutingOff by remember { mutableStateOf(Audio.usbRoutingDisabled(this)) }
-        var photoVersion by remember { mutableStateOf(0) }
-        onPhotoPicked = { wallpaper = -1; photoVersion++ }
-        val photoPreview = remember(photoVersion) { if (Wallpaper.photo.exists()) Wallpaper.render(480, 200, -1).asImageBitmap() else null }
+        var photoPreview by remember { mutableStateOf<ImageBitmap?>(null) }
+        var photoChecked by remember { mutableStateOf(!Wallpaper.photo.exists()) }
+        LaunchedEffect(photoVersion) {
+            photoPreview = withContext(Dispatchers.IO) { Wallpaper.renderPhoto(480, 200)?.asImageBitmap() }
+            photoChecked = true
+        }
         var autoTouchpad by remember { mutableStateOf(Prefs.autoTouchpad) }
         var autoKeyboard by remember { mutableStateOf(Prefs.autoKeyboard) }
         var notifications by remember { mutableStateOf(Prefs.notifications) }
@@ -344,14 +377,15 @@ class MainActivity : ComponentActivity() {
                 }
 
                 Card("Wallpaper") {
-                    val previews = remember { Wallpaper.names.indices.map { Wallpaper.render(480, 200, it).asImageBitmap() } }
+                    val previews = remember { Wallpaper.names.indices.map { Wallpaper.renderPreset(480, 200, it).asImageBitmap() } }
                     val shape = RoundedCornerShape(12.dp)
-                    val photoSelected = wallpaper == -1 && photoPreview != null
+                    val photoSelected = wallpaper == -1 && (photoPreview != null || !photoChecked)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Wallpaper.names.forEachIndexed { i, name ->
-                            val sel = wallpaper == i || (i == 0 && wallpaper == -1 && photoPreview == null)
+                            val sel = !photoSelected && (wallpaper == i || (i == 0 && wallpaper !in Wallpaper.names.indices))
                             Column(
                                 Modifier.weight(1f).mouseClick {
+                                    photoError = ""
                                     wallpaper = i
                                     Prefs.wallpaper = i
                                     DeskService.instance?.desk?.decor?.reloadWallpaper()
@@ -373,11 +407,12 @@ class MainActivity : ComponentActivity() {
                         Column(
                             Modifier.width(140.dp).mouseClick {
                                 if (photoPreview != null && wallpaper != -1) {
+                                    photoError = ""
                                     wallpaper = -1
                                     Prefs.wallpaper = -1
                                     DeskService.instance?.desk?.decor?.reloadWallpaper()
                                 } else {
-                                    pickPhoto.launch("image/*")
+                                    launchPhotoPicker()
                                 }
                             },
                             horizontalAlignment = Alignment.CenterHorizontally,
@@ -388,7 +423,8 @@ class MainActivity : ComponentActivity() {
                                     .border(2.dp, if (photoSelected) C.accent else C.stroke, shape),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                if (photoPreview != null) Image(photoPreview, null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
+                                val preview = photoPreview
+                                if (preview != null) Image(preview, null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
                                 else Label("Your photo", 12.sp, C.dim)
                             }
                             if (photoPreview != null) {
@@ -397,8 +433,17 @@ class MainActivity : ComponentActivity() {
                         }
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Label("Use your own picture as the wallpaper", 15.sp, C.text, maxLines = 2)
-                            Pill(if (photoPreview != null) "Choose another photo" else "Choose a photo") { pickPhoto.launch("image/*") }
+                            Pill(
+                                when {
+                                    photoBusy -> "Loading photo…"
+                                    photoPreview != null -> "Choose another photo"
+                                    else -> "Choose a photo"
+                                },
+                            ) { launchPhotoPicker() }
                         }
+                    }
+                    if (photoError.isNotEmpty()) {
+                        Label(photoError, 13.sp, C.accent, maxLines = 2)
                     }
                 }
 
@@ -627,7 +672,7 @@ class MainActivity : ComponentActivity() {
                                         accent = a
                                         Prefs.accent = a
                                         C.load()
-                                        DeskService.instance?.desk?.decor?.reloadWallpaper()
+                                        DeskService.instance?.desk?.decor?.reloadAccent()
                                     },
                             )
                         }
