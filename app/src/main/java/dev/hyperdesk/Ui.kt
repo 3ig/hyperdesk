@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -33,6 +34,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -40,6 +42,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,9 +86,13 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.zIndex
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
@@ -135,7 +142,7 @@ fun Appear(origin: TransformOrigin = TransformOrigin(0.5f, 1f), content: @Compos
     ) { content() }
 }
 
-enum class Icon { Wifi, Bluetooth, Phone, Camera, Volume, Gear, Prev, Play, Next, Search, Globe, Equals }
+enum class Icon { Wifi, Bluetooth, Phone, Camera, Volume, Gear, Prev, Play, Next, Search, Globe, Equals, Usb, Chevron, Keyboard }
 
 /** Small line icons drawn in code, so they stay crisp at any density and need no assets. */
 @Composable
@@ -188,6 +195,24 @@ fun Glyph(icon: Icon, color: Color, size: Dp = 18.dp) = Canvas(Modifier.size(siz
         }
         Icon.Equals -> { line(0.2f, 0.38f, 0.8f, 0.38f); line(0.2f, 0.62f, 0.8f, 0.62f) }
         Icon.Search -> { drawCircle(color, w * 0.28f, Offset(w * 0.43f, h * 0.43f), style = st); line(0.64f, 0.64f, 0.88f, 0.88f) }
+        Icon.Usb -> {
+            line(0.5f, 0.14f, 0.5f, 0.82f)
+            drawPath(Path().apply { moveTo(w * 0.5f, h * 0.06f); lineTo(w * 0.38f, h * 0.22f); lineTo(w * 0.62f, h * 0.22f); close() }, color)
+            drawCircle(color, w * 0.1f, Offset(w * 0.5f, h * 0.84f))
+            line(0.5f, 0.62f, 0.24f, 0.46f); line(0.24f, 0.46f, 0.24f, 0.34f)
+            drawCircle(color, w * 0.07f, Offset(w * 0.24f, h * 0.32f))
+            line(0.5f, 0.54f, 0.76f, 0.4f); line(0.76f, 0.4f, 0.76f, 0.3f)
+            drawRect(color, Offset(w * 0.7f, h * 0.24f), Size(w * 0.12f, h * 0.12f))
+        }
+        Icon.Chevron -> {
+            line(0.22f, 0.36f, 0.5f, 0.66f); line(0.5f, 0.66f, 0.78f, 0.36f)
+        }
+        Icon.Keyboard -> {
+            drawRoundRect(color, Offset(w * 0.06f, h * 0.22f), Size(w * 0.88f, h * 0.56f), CornerRadius(w * 0.1f), style = st)
+            for (x in listOf(0.22f, 0.36f, 0.5f, 0.64f, 0.78f)) drawCircle(color, w * 0.038f, Offset(w * x, h * 0.39f))
+            for (x in listOf(0.27f, 0.42f, 0.58f, 0.73f)) drawCircle(color, w * 0.038f, Offset(w * x, h * 0.52f))
+            line(0.3f, 0.65f, 0.7f, 0.65f)
+        }
     }
 }
 
@@ -200,20 +225,33 @@ fun Label(
     maxLines = maxLines, overflow = TextOverflow.Ellipsis,
 )
 
+/** Primary click (passing the pointer-down `uptimeMillis`), right-click (or long-press), and middle-click. */
+fun Modifier.mouseClickAt(onSecondary: (() -> Unit)? = null, onTertiary: (() -> Unit)? = null, onClick: (Long) -> Unit): Modifier =
+    mouseClickImpl(onClick, onSecondary, onTertiary, onClick)
+
 /** Primary click, right-click (or long-press) as the secondary action, and middle-click as a third. */
 fun Modifier.mouseClick(onSecondary: (() -> Unit)? = null, onTertiary: (() -> Unit)? = null, onClick: () -> Unit): Modifier =
-    pointerInput(onClick, onSecondary, onTertiary) {
+    mouseClickImpl(onClick, onSecondary, onTertiary) { onClick() }
+
+private fun Modifier.mouseClickImpl(
+    key: Any,
+    onSecondary: (() -> Unit)?,
+    onTertiary: (() -> Unit)?,
+    onClick: (Long) -> Unit,
+): Modifier =
+    pointerInput(key, onSecondary, onTertiary) {
         awaitEachGesture {
-            awaitFirstDown(requireUnconsumed = false)
+            val down = awaitFirstDown(requireUnconsumed = false)
             val secondary = currentEvent.buttons.isSecondaryPressed
             val tertiary = currentEvent.buttons.isTertiaryPressed
             var timedOut = false
             val up = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) { waitForUpOrCancellation() }
                 ?: run { timedOut = true; null }
             when {
-                tertiary && onTertiary != null -> onTertiary()
-                (secondary || timedOut) && onSecondary != null -> onSecondary()
-                up != null -> onClick()
+                tertiary -> onTertiary?.invoke()
+                secondary -> onSecondary?.invoke()
+                timedOut -> onSecondary?.invoke()
+                up != null -> onClick(down.uptimeMillis)
             }
         }
     }
@@ -223,6 +261,13 @@ fun HoverBox(
     modifier: Modifier = Modifier, selected: Boolean = false, radius: Dp = 10.dp,
     onSecondary: (() -> Unit)? = null, onTertiary: (() -> Unit)? = null, onHover: ((Boolean) -> Unit)? = null,
     onClick: () -> Unit, content: @Composable () -> Unit,
+) = HoverBox(modifier, selected, radius, onSecondary, onTertiary, onHover, onClickAt = remember(onClick) { { onClick() } }, content = content)
+
+@Composable
+fun HoverBox(
+    modifier: Modifier = Modifier, selected: Boolean = false, radius: Dp = 10.dp,
+    onSecondary: (() -> Unit)? = null, onTertiary: (() -> Unit)? = null, onHover: ((Boolean) -> Unit)? = null,
+    onClickAt: (Long) -> Unit, content: @Composable () -> Unit,
 ) {
     val src = remember { MutableInteractionSource() }
     val hovered by src.collectIsHoveredAsState()
@@ -232,7 +277,7 @@ fun HoverBox(
             .clip(RoundedCornerShape(radius))
             .background(if (selected) C.active else if (hovered) C.hover else Color.Transparent)
             .hoverable(src)
-            .mouseClick(onSecondary, onTertiary, onClick),
+            .mouseClickAt(onSecondary, onTertiary, onClickAt),
         contentAlignment = Alignment.Center,
     ) { content() }
 }
@@ -241,6 +286,21 @@ fun HoverBox(
 
 @Composable
 fun TaskbarContent(desk: Desk) {
+    val slotPx = with(LocalDensity.current) { 50.dp.toPx() }
+    val pinnedCount = desk.entries.count { it.pinned }
+    var dragPkg by remember { mutableStateOf<String?>(null) }
+    var dragFromIdx by remember { mutableStateOf(-1) }
+    var dragDeltaX by remember { mutableStateOf(0f) }
+
+    if (dragPkg != null && (pinnedCount < 2 || desk.entries.getOrNull(dragFromIdx)?.let { it.pkg == dragPkg && it.pinned } != true)) {
+        dragPkg = null
+        dragFromIdx = -1
+        dragDeltaX = 0f
+    }
+    val dragTargetIdx = if (dragPkg != null) {
+        (dragFromIdx + (dragDeltaX / slotPx).roundToInt()).coerceIn(0, pinnedCount - 1)
+    } else -1
+
     Box(Modifier.fillMaxSize().background(C.bar)) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x1FFFFFFF)))
         // Start button and apps sit in the middle of the screen; the tray stays on the right.
@@ -249,10 +309,54 @@ fun TaskbarContent(desk: Desk) {
             horizontalArrangement = if (desk.taskbarLeft) Arrangement.Start else Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            HoverBox(Modifier.size(46.dp, 40.dp), selected = desk.menuOpen, onClick = { desk.toggleMenu() }) { StartGlyph() }
+            HoverBox(Modifier.size(46.dp, 40.dp), selected = desk.menuOpen, onClickAt = { desk.toggleMenu(it) }) { StartGlyph() }
             Spacer(Modifier.width(6.dp))
-            Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-                desk.entries.forEach { e -> key(e.pkg) { AppButton(desk, e) } }
+            Row(
+                Modifier.horizontalScroll(rememberScrollState(), enabled = dragPkg == null),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                desk.entries.forEachIndexed { idx, e ->
+                    key(e.pkg) {
+                        val isDragging = dragPkg == e.pkg
+                        val targetShift = when {
+                            dragPkg == null || !e.pinned || isDragging -> 0f
+                            dragFromIdx < dragTargetIdx && idx in (dragFromIdx + 1)..dragTargetIdx -> -slotPx
+                            dragFromIdx > dragTargetIdx && idx in dragTargetIdx until dragFromIdx -> slotPx
+                            else -> 0f
+                        }
+                        AppButton(
+                            desk = desk,
+                            e = e,
+                            index = idx,
+                            pinnedCount = pinnedCount,
+                            isDragging = isDragging,
+                            isAnyDragging = dragPkg != null,
+                            dragOffsetX = if (isDragging) dragDeltaX else 0f,
+                            targetShift = targetShift,
+                            onDragStart = { startIdx ->
+                                dragPkg = e.pkg
+                                dragFromIdx = startIdx
+                                dragDeltaX = 0f
+                            },
+                            onDrag = { dx ->
+                                val minDx = -dragFromIdx * slotPx
+                                val maxDx = (pinnedCount - 1 - dragFromIdx) * slotPx
+                                dragDeltaX = dx.coerceIn(minDx, maxDx)
+                            },
+                            onDragEnd = { commit ->
+                                val pkg = dragPkg
+                                val from = dragFromIdx
+                                val to = dragTargetIdx
+                                dragPkg = null
+                                dragFromIdx = -1
+                                dragDeltaX = 0f
+                                if (commit && pkg != null && to >= 0 && to != from) {
+                                    desk.movePinned(pkg, to)
+                                }
+                            },
+                        )
+                    }
+                }
             }
         }
     }
@@ -270,7 +374,7 @@ fun TaskbarContent(desk: Desk) {
         HoverBox(Modifier.size(40.dp), onClick = { desk.back() }) { BackGlyph() }
         HoverBox(Modifier.size(40.dp), onClick = { desk.showDesktop() }) { DesktopGlyph() }
         Spacer(Modifier.width(2.dp))
-        HoverBox(Modifier.height(40.dp), selected = desk.quickOpen, onClick = { desk.toggleQuick() }) {
+        HoverBox(Modifier.height(40.dp), selected = desk.quickOpen, onClickAt = { desk.toggleQuick(it) }) {
             Row(Modifier.padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (Notifs.list.isNotEmpty()) {
                     Box(Modifier.size(7.dp).clip(RoundedCornerShape(4.dp)).background(C.accent))
@@ -283,24 +387,154 @@ fun TaskbarContent(desk: Desk) {
 }
 
 @Composable
-private fun AppButton(desk: Desk, e: BarEntry) {
+private fun AppButton(
+    desk: Desk,
+    e: BarEntry,
+    index: Int,
+    pinnedCount: Int,
+    isDragging: Boolean,
+    isAnyDragging: Boolean,
+    dragOffsetX: Float,
+    targetShift: Float,
+    onDragStart: (Int) -> Unit,
+    onDrag: (Float) -> Unit,
+    onDragEnd: (Boolean) -> Unit,
+) {
     val app = Apps.get(desk.ctx, e.pkg) ?: return
     var x by remember { mutableStateOf(0) }
-    var hovered by remember { mutableStateOf(false) }
-    LaunchedEffect(hovered) {
-        if (hovered) { delay(450); desk.showTip(x, app.label, if (e.running) e.pkg else null) } else desk.hideTip()
+    val src = remember { MutableInteractionSource() }
+    val hovered by src.collectIsHoveredAsState()
+    LaunchedEffect(hovered, isAnyDragging) {
+        if (hovered && !isAnyDragging) {
+            delay(450)
+            desk.showTip(x, app.label, if (e.running) e.pkg else null)
+        } else {
+            desk.hideTip()
+        }
     }
+    val shift = remember { Animatable(0f) }
+    LaunchedEffect(targetShift, isAnyDragging) {
+        if (!isAnyDragging) shift.snapTo(0f)
+        else shift.animateTo(targetShift, spring(stiffness = 600f, dampingRatio = 0.85f))
+    }
+
+    val curEntry by rememberUpdatedState(e)
+    val curIndex by rememberUpdatedState(index)
+    val curPinnedCount by rememberUpdatedState(pinnedCount)
+    val curOnDragStart by rememberUpdatedState(onDragStart)
+    val curOnDrag by rememberUpdatedState(onDrag)
+    val curOnDragEnd by rememberUpdatedState(onDragEnd)
+
     val indicator by animateDpAsState(if (e.focused) 18.dp else if (e.running) 6.dp else 0.dp, label = "indicator")
-    HoverBox(
-        Modifier.padding(horizontal = 2.dp).size(46.dp, 42.dp).onGloballyPositioned { x = it.positionInWindow().x.toInt() },
-        selected = e.focused,
-        onSecondary = { desk.showPopup(x, desk.menuFor(e)) },
-        onTertiary = { desk.closeApp(e.pkg) },
-        onHover = { h -> hovered = h },
-        onClick = { desk.dismissPopup(); desk.hideTip(); desk.onBarClick(e.pkg) },
+    val lift by animateFloatAsState(
+        if (isDragging) 1.5f else if (hovered && !isAnyDragging) 1f else 0f,
+        spring(dampingRatio = 0.6f, stiffness = 500f),
+        label = "lift",
+    )
+
+    // Keep pointerInput before graphicsLayer so drag deltas stay in untranslated layout coordinates.
+    Box(
+        Modifier
+            .zIndex(if (isDragging) 1f else 0f)
+            .onGloballyPositioned { x = it.positionInWindow().x.toInt() }
+            .hoverable(src)
+            .pointerInput(e.pkg) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val secondary = currentEvent.buttons.isSecondaryPressed
+                    val tertiary = currentEvent.buttons.isTertiaryPressed
+                    if (secondary || tertiary) {
+                        waitForUpOrCancellation()
+                        if (tertiary) desk.closeApp(curEntry.pkg)
+                        else desk.showPopup(x, desk.menuFor(curEntry))
+                        return@awaitEachGesture
+                    }
+                    val pointerId = down.id
+                    val startX = down.position.x
+                    val slop = minOf(viewConfiguration.touchSlop, 8.dp.toPx())
+                    val startTime = android.os.SystemClock.uptimeMillis()
+                    val longPressMs = viewConfiguration.longPressTimeoutMillis
+                    var dragging = false
+                    var up = false
+                    var cancelled = false
+
+                    while (!dragging && !up && !cancelled) {
+                        val remaining = longPressMs - (android.os.SystemClock.uptimeMillis() - startTime)
+                        val event = if (remaining > 0L) withTimeoutOrNull(remaining) { awaitPointerEvent() } else null
+                        if (event == null) {
+                            desk.showPopup(x, desk.menuFor(curEntry))
+                            waitForUpOrCancellation()
+                            return@awaitEachGesture
+                        }
+                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                        val canDrag = curEntry.pinned && curPinnedCount > 1
+                        if (!change.pressed) {
+                            if (!change.isConsumed) up = true else cancelled = true
+                        } else if (canDrag && abs(change.position.x - startX) > slop) {
+                            dragging = true
+                            change.consume()
+                            desk.dismissPopup()
+                            desk.hideTip()
+                            curOnDragStart(curIndex)
+                            curOnDrag(change.position.x - startX)
+                        } else if (!canDrag && (
+                            change.position.x < 0f || change.position.x > size.width ||
+                                change.position.y < 0f || change.position.y > size.height
+                            )
+                        ) {
+                            cancelled = true
+                        }
+                    }
+
+                    if (up) {
+                        desk.dismissPopup()
+                        desk.hideTip()
+                        desk.onBarClick(curEntry.pkg)
+                        return@awaitEachGesture
+                    }
+
+                    if (dragging) {
+                        var committed = false
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                if (!change.pressed) {
+                                    change.consume()
+                                    committed = true
+                                    break
+                                }
+                                change.consume()
+                                curOnDrag(change.position.x - startX)
+                            }
+                        } finally {
+                            curOnDragEnd(committed)
+                        }
+                    }
+                }
+            }
+            .graphicsLayer {
+                translationX = when {
+                    isDragging -> dragOffsetX
+                    isAnyDragging -> shift.value
+                    else -> 0f
+                }
+            }
+            .padding(horizontal = 2.dp)
+            .size(46.dp, 42.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (isDragging || e.focused) C.active else if (hovered && !isAnyDragging) C.hover else Color.Transparent),
+        contentAlignment = Alignment.Center,
     ) {
-        val lift by animateFloatAsState(if (hovered) 1f else 0f, spring(dampingRatio = 0.6f, stiffness = 500f), label = "lift")
-        Image(app.icon, app.label, Modifier.size(30.dp).graphicsLayer { translationY = -2.dp.toPx() * lift; scaleX = 1f + 0.08f * lift; scaleY = 1f + 0.08f * lift })
+        Image(
+            app.icon,
+            app.label,
+            Modifier.size(30.dp).graphicsLayer {
+                translationY = -2.dp.toPx() * lift
+                scaleX = 1f + 0.08f * lift
+                scaleY = 1f + 0.08f * lift
+            },
+        )
         Box(Modifier.fillMaxSize().padding(bottom = 2.dp), contentAlignment = Alignment.BottomCenter) {
             Box(Modifier.size(indicator, 3.dp).clip(RoundedCornerShape(2.dp)).background(if (e.focused) C.accent else C.dim))
         }
@@ -613,16 +847,33 @@ private fun NotifRow(desk: Desk, n: Notif, modifier: Modifier = Modifier, big: B
 fun QuickPanelContent(desk: Desk) {
     val ctx = LocalContext.current
     val audio = remember { ctx.getSystemService(AudioManager::class.java) }
-    val max = remember { audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
+    var max by remember { mutableStateOf(audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)) }
     var volume by remember { mutableStateOf(audio.getStreamVolume(AudioManager.STREAM_MUSIC) / max.toFloat()) }
+    var audioExpanded by remember { mutableStateOf(false) }
+    var kbdExpanded by remember { mutableStateOf(false) }
+    var selectedKbdDesc by remember { mutableStateOf("") }
+    var usbRoutingOff by remember { mutableStateOf(Audio.usbRoutingDisabled(ctx)) }
     var wifi by remember { mutableStateOf<Boolean?>(null) }
     var bt by remember { mutableStateOf<Boolean?>(null) }
+    fun readVolume() {
+        val m = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        max = m
+        volume = audio.getStreamVolume(AudioManager.STREAM_MUSIC) / m.toFloat()
+    }
     LaunchedEffect(Unit) {
+        Audio.refresh(ctx)
+        Keyboard.refresh(ctx)
+        usbRoutingOff = Audio.usbRoutingDisabled(ctx)
+        readVolume()
         ShellClient.request("sh", "settings get global wifi_on; settings get global bluetooth_on") { r ->
             val lines = r?.lines().orEmpty()
             wifi = lines.getOrNull(0)?.trim()?.let { it != "0" && it != "null" }
             bt = lines.getOrNull(1)?.trim()?.let { it != "0" && it != "null" }
         }
+    }
+    LaunchedEffect(Audio.active?.id) {
+        delay(120)
+        readVolume()
     }
     fun media(code: Int) {
         audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
@@ -635,9 +886,13 @@ fun QuickPanelContent(desk: Desk) {
         ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
     }
     val shape = RoundedCornerShape(20.dp)
+    val maxPanelH = with(LocalDensity.current) {
+        (desk.deskArea.height() - desk.dp(24)).coerceAtLeast(desk.dp(240)).toDp()
+    }
     Appear(TransformOrigin(1f, 1f)) {
         Column(
-            Modifier.fillMaxWidth().clip(shape).background(C.surface).border(1.dp, C.stroke, shape).padding(18.dp),
+            Modifier.fillMaxWidth().heightIn(max = maxPanelH).clip(shape).background(C.surface).border(1.dp, C.stroke, shape)
+                .verticalScroll(rememberScrollState()).padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
@@ -662,25 +917,257 @@ fun QuickPanelContent(desk: Desk) {
                     }
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Tile(Modifier.weight(1f), Icon.Phone, "Phone screen", !desk.panelOff) { desk.setPanel(desk.panelOff) }
+                    Tile(Modifier.weight(1f), Icon.Phone, "Phone screen", !desk.panelOff) { desk.setPanel(desk.panelOff, userInitiated = true) }
                     Tile(Modifier.weight(1f), Icon.Camera, "Screenshot", false) { desk.screenshot() }
                 }
             }
 
-            Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(C.field).padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Glyph(Icon.Volume, C.text, 18.dp)
-                Spacer(Modifier.width(12.dp))
-                Box(Modifier.weight(1f)) {
-                    Slider(volume) { v ->
-                        volume = v
-                        audio.setStreamVolume(AudioManager.STREAM_MUSIC, (v * max + 0.5f).toInt(), 0)
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(C.field)) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Glyph(Icon.Volume, C.text, 18.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Box(Modifier.weight(1f)) {
+                        Slider(volume) { v ->
+                            volume = v
+                            audio.setStreamVolume(AudioManager.STREAM_MUSIC, (v * max + 0.5f).toInt(), 0)
+                        }
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Label("${(volume * 100).toInt()}", 12.sp, C.dim, modifier = Modifier.width(24.dp), align = TextAlign.End)
+                }
+                Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x14FFFFFF)))
+                val outputs = Audio.outputs
+                val current = Audio.active
+                val chevronRot by animateFloatAsState(if (audioExpanded) 180f else 0f, tween(140), label = "chevron")
+                HoverBox(
+                    Modifier.fillMaxWidth().height(38.dp),
+                    radius = 10.dp,
+                    onClick = {
+                        audioExpanded = !audioExpanded
+                        if (audioExpanded) {
+                            kbdExpanded = false
+                            Audio.refresh(ctx)
+                            usbRoutingOff = Audio.usbRoutingDisabled(ctx)
+                        }
+                    },
+                ) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Glyph(if (current?.isUsb == true) Icon.Usb else Icon.Volume, if (current?.isUsb == true) C.accent else C.dim, 14.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Label(
+                            current?.label ?: outputs.firstOrNull()?.label ?: "Sound output",
+                            12.sp, C.text, FontWeight.Medium, modifier = Modifier.weight(1f),
+                        )
+                        if (outputs.size > 1) {
+                            Label("${outputs.size}", 11.sp, C.dim)
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        Box(Modifier.graphicsLayer { rotationZ = chevronRot }) { Glyph(Icon.Chevron, C.dim, 14.dp) }
                     }
                 }
-                Spacer(Modifier.width(12.dp))
-                Label("${(volume * 100).toInt()}", 12.sp, C.dim, modifier = Modifier.width(24.dp), align = TextAlign.End)
+                if (audioExpanded) {
+                    Column(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(start = 8.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Label("Sound output", 11.sp, C.dim, FontWeight.Medium, Modifier.weight(1f))
+                            if (desk.helper && Audio.hasPreferred) {
+                                HoverBox(Modifier.height(24.dp), radius = 7.dp, onClick = { desk.resetAudio { readVolume() } }) {
+                                    Label("Auto", 11.sp, C.accent, FontWeight.Medium, modifier = Modifier.padding(horizontal = 8.dp))
+                                }
+                            }
+                        }
+                        Column(
+                            Modifier.fillMaxWidth().heightIn(max = 180.dp).verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            outputs.forEach { dev ->
+                                key(dev.id) {
+                                    HoverBox(
+                                        Modifier.fillMaxWidth().height(36.dp),
+                                        selected = dev.active,
+                                        radius = 9.dp,
+                                        onClick = { if (desk.helper && Audio.helperSupported) desk.selectAudio(dev) { readVolume() } },
+                                    ) {
+                                        Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            Box(
+                                                Modifier.size(7.dp).clip(RoundedCornerShape(4.dp))
+                                                    .background(if (dev.active) C.accent else Color.Transparent),
+                                            )
+                                            Spacer(Modifier.width(9.dp))
+                                            Label(
+                                                dev.label, 12.sp,
+                                                if (dev.active) C.text else C.dim,
+                                                if (dev.active) FontWeight.Medium else FontWeight.Normal,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            if (!dev.label.contains(dev.kind, ignoreCase = true)) {
+                                                Label(dev.kind, 11.sp, C.dim)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (usbRoutingOff) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Label("USB audio routing is off in Developer options (replug after turning on).", 11.sp, C.accent, maxLines = 2, modifier = Modifier.weight(1f))
+                                Spacer(Modifier.width(8.dp))
+                                HoverBox(Modifier.height(26.dp), radius = 7.dp, onClick = {
+                                    Audio.enableUsbRouting(ctx) { usbRoutingOff = Audio.usbRoutingDisabled(ctx) }
+                                }) {
+                                    Label("Turn on", 11.sp, C.text, FontWeight.Medium, modifier = Modifier.padding(horizontal = 8.dp))
+                                }
+                            }
+                        }
+                        if (Audio.unregisteredUsb.isNotEmpty()) {
+                            Label(
+                                "USB detected (${Audio.unregisteredUsb.joinToString()}), but Android did not register it as an audio output.",
+                                11.sp, C.dim, maxLines = 3, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        } else if (outputs.size <= 1 && !usbRoutingOff) {
+                            Label("No other audio outputs detected.", 11.sp, C.dim, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+                        }
+                        if (!desk.helper) {
+                            Label("Helper offline — cannot switch output.", 11.sp, C.accent, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+                        } else if (!Audio.helperSupported) {
+                            Label("Restart the window helper to switch output.", 11.sp, C.accent, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+                        }
+                    }
+                }
+            }
+
+            val keyboards = Keyboard.keyboards
+            if (keyboards.isNotEmpty()) {
+                val activeKbd = keyboards.firstOrNull { it.descriptor == selectedKbdDesc } ?: keyboards.first()
+                val kbdChevronRot by animateFloatAsState(if (kbdExpanded) 180f else 0f, tween(140), label = "kbdChevron")
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(C.field)) {
+                    HoverBox(
+                        Modifier.fillMaxWidth().height(38.dp),
+                        radius = 10.dp,
+                        onClick = {
+                            kbdExpanded = !kbdExpanded
+                            if (kbdExpanded) {
+                                audioExpanded = false
+                                Keyboard.refresh(ctx)
+                            }
+                        },
+                    ) {
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Glyph(Icon.Keyboard, if (activeKbd.userSelected) C.accent else C.dim, 15.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Label(
+                                activeKbd.layoutDisplay,
+                                12.sp, C.text, FontWeight.Medium, modifier = Modifier.weight(1f),
+                            )
+                            if (keyboards.size > 1) {
+                                Label("${keyboards.size}", 11.sp, C.dim)
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            Box(Modifier.graphicsLayer { rotationZ = kbdChevronRot }) { Glyph(Icon.Chevron, C.dim, 14.dp) }
+                        }
+                    }
+                    if (kbdExpanded) {
+                        Column(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 2.dp, bottom = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Label("Keyboard layout", 11.sp, C.dim, FontWeight.Medium)
+                                if (keyboards.size == 1) {
+                                    Spacer(Modifier.width(8.dp))
+                                    Label(activeKbd.label, 11.sp, C.dim, modifier = Modifier.weight(1f), align = TextAlign.End)
+                                }
+                            }
+                            if (keyboards.size > 1) {
+                                Row(
+                                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp, vertical = 2.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    keyboards.forEach { k ->
+                                        key(k.descriptor) {
+                                            val sel = k.descriptor == activeKbd.descriptor
+                                            HoverBox(
+                                                Modifier.height(26.dp),
+                                                selected = sel,
+                                                radius = 7.dp,
+                                                onClick = { selectedKbdDesc = k.descriptor },
+                                            ) {
+                                                Label(
+                                                    k.label, 11.sp,
+                                                    if (sel) C.text else C.dim,
+                                                    if (sel) FontWeight.Medium else FontWeight.Normal,
+                                                    modifier = Modifier.padding(horizontal = 8.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            val (pinned, rest) = Keyboard.orderedLayouts(activeKbd, activeKbd.layoutDescriptor)
+                            if (pinned.isNotEmpty() || rest.isNotEmpty()) {
+                                Column(
+                                    Modifier.fillMaxWidth().heightIn(max = 180.dp).verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    val renderRow: @Composable (KeyboardLayoutOption) -> Unit = { opt ->
+                                        val isSelected = opt.descriptor == activeKbd.layoutDescriptor
+                                        HoverBox(
+                                            Modifier.fillMaxWidth().height(34.dp),
+                                            selected = isSelected,
+                                            radius = 9.dp,
+                                            onClick = {
+                                                if (desk.helper && Keyboard.helperSupported) {
+                                                    desk.selectKeyboardLayout(activeKbd, opt)
+                                                }
+                                            },
+                                        ) {
+                                            Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                Box(
+                                                    Modifier.size(7.dp).clip(RoundedCornerShape(4.dp))
+                                                        .background(if (isSelected) C.accent else Color.Transparent),
+                                                )
+                                                Spacer(Modifier.width(9.dp))
+                                                Label(
+                                                    opt.label, 12.sp,
+                                                    if (isSelected) C.text else C.dim,
+                                                    if (isSelected) FontWeight.Medium else FontWeight.Normal,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                val tag = opt.typeTag
+                                                if (tag.isNotEmpty() && !opt.label.contains(tag, ignoreCase = true)) {
+                                                    Label(tag, 10.sp, C.dim)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    pinned.forEach { opt -> key("p:${opt.descriptor}") { renderRow(opt) } }
+                                    if (pinned.isNotEmpty() && rest.isNotEmpty()) {
+                                        Box(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 3.dp).height(1.dp).background(Color(0x14FFFFFF)))
+                                    }
+                                    rest.forEach { opt -> key(opt.descriptor) { renderRow(opt) } }
+                                }
+                            } else if (desk.helper && Keyboard.helperSupported) {
+                                Label(
+                                    if (Keyboard.layoutsLoaded) "No keyboard layouts available." else "Loading layouts…",
+                                    11.sp, C.dim, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                )
+                            }
+                            if (!desk.helper) {
+                                Label("Helper offline — cannot change layout.", 11.sp, C.accent, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+                            } else if (!Keyboard.helperSupported) {
+                                Label("Restart the window helper to change layout.", 11.sp, C.accent, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+                            }
+                        }
+                    }
+                }
             }
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {

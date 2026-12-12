@@ -45,6 +45,25 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         private set
     var panelOff by mutableStateOf(false)
         private set
+    private val phoneBlank = PhoneBlank(svc) { setPanel(true, userInitiated = true) }
+    private var panelHwOff = false
+    private var panelManuallyOn = false
+    private var panelOffUserInitiated = false
+    private val panelOffTask = Runnable {
+        if (stopped || !panelOff) return@Runnable
+        val notify = panelOffUserInitiated
+        ShellClient.request("panel", 0) { r ->
+            if (stopped || !panelOff) {
+                if (r == "hw" || r == "") ShellClient.request("panel", 2)
+                return@request
+            }
+            if (r == "hw" || r == "") {
+                panelHwOff = true
+            } else if (notify) {
+                toast("Phone screen blanked · double-tap phone to wake")
+            }
+        }
+    }
     var taskbarLeft by mutableStateOf(Prefs.taskbarLeft)
 
     // Exclusive full screen: one window covers the whole monitor, with no title bar and no taskbar.
@@ -71,6 +90,37 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
             "minimize" -> task()?.let(::minimize)
             "apps" -> android.util.Log.i("HyperDesk", "apps=${Apps.all.size} has(${a.getOrNull(1)})=${Apps.all.any { it.pkg == a.getOrNull(1) }}")
             "scale" -> { Prefs.scale = a.getOrNull(1)?.toIntOrNull() ?: 100; applyScale() }
+            "audio" -> when (val arg = a.getOrNull(1)) {
+                null -> Audio.refresh(svc) { android.util.Log.i("HyperDesk", "audio=$it unregistered=${Audio.unregisteredUsb}") }
+                "clear" -> resetAudio()
+                else -> arg.toIntOrNull()?.let { targetId ->
+                    Audio.refresh(svc) { list -> list.firstOrNull { it.id == targetId }?.let { selectAudio(it) } }
+                }
+            }
+            "kbd" -> when (val arg = a.getOrNull(1)) {
+                null -> Keyboard.refresh(svc) { android.util.Log.i("HyperDesk", "keyboards=$it layouts=${Keyboard.layouts.size}") }
+                else -> Keyboard.refresh(svc) { list ->
+                    val explicit = if (a.size >= 3) list.firstOrNull { it.descriptor == arg || it.id == arg.toIntOrNull() } else null
+                    val kbd = explicit ?: list.firstOrNull()
+                    val query = (if (explicit != null) a.drop(2) else a.drop(1)).joinToString(" ")
+                    val opt = Keyboard.layouts.firstOrNull { it.descriptor == query || it.descriptor.endsWith("/$query") }
+                        ?: Keyboard.layouts.firstOrNull { it.matches(query) }
+                    if (kbd != null && opt != null) selectKeyboardLayout(kbd, opt)
+                }
+            }
+            "panel" -> when (a.getOrNull(1)) {
+                "on" -> setPanel(true, userInitiated = true)
+                "off" -> setPanel(false, userInitiated = true)
+            }
+            "vib" -> when (a.getOrNull(1)) {
+                "off" -> Vibration.suppress(svc)
+                "on" -> Vibration.restore()
+            }
+            "mouse" -> {
+                a.getOrNull(1)?.toIntOrNull()?.let { Prefs.mouseSensitivity = it }
+                a.getOrNull(2)?.let { Prefs.mouseAcceleration = it != "0" && it != "false" }
+                applyMouse()
+            }
         }
     }
 
@@ -198,18 +248,245 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
     /** New windows still owed a re-layout nudge: id → how many have been done. */
     private val kicks = HashMap<Int, Int>()
 
+    private var lastBackdropLaunch = -2000L
+    private var backdropResizeAttempts = 0
+    private var backdropReorderAttempts = 0
+
+    private fun ensureBackdrop() {
+        if (stopped || fullscreenId != -1) return
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastBackdropLaunch < 2000) return
+        lastBackdropLaunch = now
+        BackdropActivity.open(svc, id, screen)
+    }
+
     fun start() {
         setXiaomiDots(false)
         decor.start()
         showTaskbar()
         bindMice(offerTouchpad = true)
+        if (Prefs.hasMouseSettings) applyMouse()
         if (Prefs.panelOff) setPanel(false)
         ShellClient.request("fixnav")
         ensureNotificationAccess()
         applyScale()
         setMonitorIme(true)
         setDockDnd(true)
+        setSuppressVibration(true)
+        startAudio()
+        startKeyboards()
+        ui.post { ensureBackdrop() }
         refresh()
+    }
+
+    // ---- audio output routing ----
+
+    private var stopped = false
+    private var audioPickedManually = false
+    private var manualAudioId = -1
+    private var audioRegistered = false
+    private val audioSync = Runnable { syncAudio() }
+    private val audioCallback = object : android.media.AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out android.media.AudioDeviceInfo>) = scheduleAudioSync(450)
+        override fun onAudioDevicesRemoved(removedDevices: Array<out android.media.AudioDeviceInfo>) {
+            if (manualAudioId != -1 && removedDevices.any { it.id == manualAudioId }) {
+                manualAudioId = -1
+                audioPickedManually = false
+            }
+            scheduleAudioSync(450)
+        }
+    }
+
+    private fun startAudio() {
+        stopped = false
+        if (!audioRegistered) {
+            try {
+                svc.getSystemService(android.media.AudioManager::class.java)?.registerAudioDeviceCallback(audioCallback, ui)
+                audioRegistered = true
+            } catch (_: Exception) {
+            }
+        }
+        scheduleAudioSync(300)
+    }
+
+    private fun stopAudio() {
+        stopped = true
+        ui.removeCallbacks(audioSync)
+        if (audioRegistered) {
+            try {
+                svc.getSystemService(android.media.AudioManager::class.java)?.unregisterAudioDeviceCallback(audioCallback)
+            } catch (_: Exception) {
+            }
+            audioRegistered = false
+        }
+        audioPickedManually = false
+        manualAudioId = -1
+        if (Prefs.audioManaged) Audio.clear(svc)
+    }
+
+    private fun scheduleAudioSync(delayMs: Long) {
+        if (stopped) return
+        ui.removeCallbacks(audioSync)
+        ui.postDelayed(audioSync, delayMs)
+    }
+
+    /** Pin a connected USB audio interface as preferred for media so HDMI/DP audio from the monitor does not steal sound. */
+    private fun syncAudio() {
+        if (stopped) return
+        Audio.refresh(svc) { list ->
+            if (stopped || !ShellClient.connected || !Audio.helperSupported || !Prefs.preferUsbAudio || audioPickedManually) return@refresh
+            val usb = list.firstOrNull { it.isUsb } ?: return@refresh
+            if (list.any { it.isUsb && it.preferred }) return@refresh
+            val wasOnUsb = list.any { it.isUsb && it.active }
+            Audio.select(svc, usb) { ok ->
+                if (stopped) return@select
+                val nowActive = Audio.outputs.any { it.id == usb.id && it.active }
+                if (ok && nowActive && !wasOnUsb) toast("Sound → ${usb.label}")
+            }
+        }
+    }
+
+    fun selectAudio(device: AudioOutput, onDone: ((Boolean) -> Unit)? = null) {
+        val prevManual = audioPickedManually
+        val prevId = manualAudioId
+        audioPickedManually = true
+        manualAudioId = device.id
+        Audio.select(svc, device) { ok ->
+            if (!ok && !stopped) {
+                audioPickedManually = prevManual
+                manualAudioId = prevId
+                toast(if (!Audio.helperSupported) "Restart the window helper to switch sound output" else "Could not switch sound output")
+            }
+            onDone?.invoke(ok)
+        }
+    }
+
+    fun resetAudio(onDone: ((Boolean) -> Unit)? = null) {
+        val prevManual = audioPickedManually
+        val prevId = manualAudioId
+        audioPickedManually = true
+        manualAudioId = -1
+        Audio.clear(svc) { ok ->
+            if (!ok && !stopped) {
+                audioPickedManually = prevManual
+                manualAudioId = prevId
+            }
+            onDone?.invoke(ok)
+        }
+    }
+
+    fun applyPreferUsbAudio() {
+        if (stopped) return
+        if (Prefs.preferUsbAudio) {
+            audioPickedManually = false
+            manualAudioId = -1
+            syncAudio()
+        } else if (Prefs.audioManaged && !audioPickedManually) {
+            Audio.clear(svc)
+        }
+    }
+
+    // ---- physical keyboard layouts ----
+
+    private var keyboardRegistered = false
+    private val keyboardTried = HashMap<String, String>()
+    private val keyboardSync = Runnable { syncKeyboards() }
+    private val mouseSync = Runnable { bindMice(offerTouchpad = false) }
+    private val inputListener = object : android.hardware.input.InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(deviceId: Int) {
+            scheduleKeyboardSync(350)
+            if (Prefs.autoMouse) {
+                val dev = android.view.InputDevice.getDevice(deviceId)
+                val isExternalPointer = dev != null && dev.isExternal && !dev.isVirtual &&
+                    dev.name != "HyperDesk Touchpad" &&
+                    (dev.supportsSource(android.view.InputDevice.SOURCE_MOUSE) ||
+                        dev.supportsSource(android.view.InputDevice.SOURCE_TOUCHPAD))
+                if (isExternalPointer) scheduleMouseSync()
+            }
+        }
+        override fun onInputDeviceRemoved(deviceId: Int) {
+            keyboardTried.clear()
+            scheduleKeyboardSync(350)
+        }
+        override fun onInputDeviceChanged(deviceId: Int) = scheduleKeyboardSync(350)
+    }
+
+    private fun startKeyboards() {
+        if (!keyboardRegistered) {
+            try {
+                svc.getSystemService(android.hardware.input.InputManager::class.java)?.registerInputDeviceListener(inputListener, ui)
+                keyboardRegistered = true
+            } catch (_: Exception) {
+            }
+        }
+        scheduleKeyboardSync(350)
+    }
+
+    private fun stopKeyboards() {
+        ui.removeCallbacks(keyboardSync)
+        ui.removeCallbacks(mouseSync)
+        if (keyboardRegistered) {
+            try {
+                svc.getSystemService(android.hardware.input.InputManager::class.java)?.unregisterInputDeviceListener(inputListener)
+            } catch (_: Exception) {
+            }
+            keyboardRegistered = false
+        }
+        keyboardTried.clear()
+    }
+
+    private fun scheduleMouseSync() {
+        if (stopped) return
+        ui.removeCallbacks(mouseSync)
+        ui.postDelayed(mouseSync, 250)
+    }
+
+    private fun scheduleKeyboardSync(delayMs: Long) {
+        if (stopped) return
+        ui.removeCallbacks(keyboardSync)
+        ui.postDelayed(keyboardSync, delayMs)
+    }
+
+    /** Re-apply saved or default external keyboard layouts when Android leaves a keyboard on an automatic default. */
+    private fun syncKeyboards() {
+        if (stopped) return
+        Keyboard.refresh(svc) { list ->
+            if (stopped || !ShellClient.connected || !Keyboard.helperSupported) return@refresh
+            val fallback = Prefs.defaultKeyboardLayout.takeIf { it.isNotEmpty() }
+            for (kbd in list) {
+                if (kbd.userSelected) continue
+                val saved = Prefs.keyboardLayout(kbd.descriptor)
+                val targetDesc = saved ?: fallback ?: continue
+                if (kbd.layoutDescriptor == targetDesc) continue
+                if (keyboardTried[kbd.descriptor] == targetDesc) continue
+                val opt = Keyboard.findLayout(targetDesc) ?: continue
+                if (!opt.compatibleWith(kbd)) continue
+                keyboardTried[kbd.descriptor] = targetDesc
+                Keyboard.select(svc, kbd, opt, remember = saved != null) { ok ->
+                    if (!stopped && ok) toast("Keyboard → ${opt.label}")
+                }
+            }
+        }
+    }
+
+    fun selectKeyboardLayout(kbd: ExternalKeyboard, layout: KeyboardLayoutOption, onDone: ((Boolean) -> Unit)? = null) {
+        keyboardTried.remove(kbd.descriptor)
+        Keyboard.select(svc, kbd, layout) { ok ->
+            if (!stopped) {
+                if (ok) {
+                    toast("Keyboard → ${layout.display}")
+                } else {
+                    toast(if (!Keyboard.helperSupported) "Restart the window helper to change keyboard layout" else "Could not change keyboard layout")
+                }
+            }
+            onDone?.invoke(ok)
+        }
+    }
+
+    fun applyDefaultKeyboardLayout() {
+        if (stopped) return
+        keyboardTried.clear()
+        syncKeyboards()
     }
 
     private var touchpadOffered = false
@@ -220,10 +497,13 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         ShellClient.request("mouse", id) { n ->
             if (offerTouchpad && n == "0" && Prefs.autoTouchpad && !touchpadOffered) {
                 touchpadOffered = true
+                if (panelOff) setPanel(true)
                 TouchpadActivity.open(svc)
             }
         }
     }
+
+    fun applyMouse() = Mouse.apply(id)
 
     private var keyboardFor = 0L
 
@@ -237,6 +517,7 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         if (editable) {
             if (svc.hasHardwareKeyboard()) return
             keyboardFor = now
+            if (panelOff) setPanel(true)
             TouchpadActivity.showKeyboard(svc)
         } else if (clicked && now - keyboardFor > 600) {
             TouchpadActivity.hideKeyboard()
@@ -255,6 +536,12 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
     }
 
     fun applyDockDnd() = setDockDnd(Prefs.dockDnd).also { if (!Prefs.dockDnd) setDockDnd(false) }
+
+    private fun setSuppressVibration(docked: Boolean) {
+        if (docked && Prefs.suppressVibration) Vibration.suppress(svc) else Vibration.restore()
+    }
+
+    fun applySuppressVibration() = setSuppressVibration(!stopped && Prefs.suppressVibration)
 
     /** The system's own on-screen keyboard would open on the monitor itself; keep it off there while docked. */
     private fun setMonitorIme(hidden: Boolean) = ShellClient.request("imepolicy", id, if (hidden) 2 else 0)
@@ -281,12 +568,17 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         ui.removeCallbacksAndMessages(null)
         decor.stop()
         taskbar.hide()
+        BackdropActivity.close()
         setXiaomiDots(true)
         ShellClient.request("mouse", -1)
         ShellClient.request("pointer_stop")
         setMonitorIme(false)
         setDockDnd(false)
-        if (panelOff) setPanel(true)
+        setSuppressVibration(false)
+        stopAudio()
+        stopKeyboards()
+        phoneBlank.hide()
+        if (panelOff || panelHwOff) setPanel(true)
     }
 
     /**
@@ -316,19 +608,26 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         ensureNotificationAccess()
         applyScale()
         setMonitorIme(true)
+        setSuppressVibration(true)
         bindMice(offerTouchpad = true)
-        if (Prefs.panelOff) setPanel(false)
+        if (Prefs.hasMouseSettings) applyMouse()
+        if (Prefs.panelOff && !panelManuallyOn) setPanel(false)
+        scheduleAudioSync(200)
+        scheduleKeyboardSync(250)
         refresh()
     }
 
-    fun toggleMenu() = if (menuOpen) hideMenu() else showMenu()
+    fun toggleMenu(downTime: Long = -1L) {
+        if (menuOpen) hideMenu()
+        else if (!startMenu.dismissedBy(downTime)) showMenu()
+    }
 
     fun showMenu() {
         // Cheap safety net in case an install was missed (the menu updates in place when the list arrives).
         Apps.load(svc)
         dismissPopup()
         hideQuick()
-        if (taskbarLeft) startMenu.show(dp(640), minOf(dp(700), deskArea.height() - dp(24)), Gravity.BOTTOM or Gravity.LEFT, dp(12), barH + dp(12))
+        if (taskbarLeft) startMenu.show(dp(640), minOf(dp(700), deskArea.height() - dp(24)), Gravity.BOTTOM or Gravity.START, dp(12), barH + dp(12))
         else startMenu.show(dp(640), minOf(dp(700), deskArea.height() - dp(24)), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL, 0, barH + dp(12))
         menuOpen = true
     }
@@ -389,7 +688,7 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         if (!Prefs.notifications) return
         ui.post {
             toastNotif = n
-            notifWin.show(dp(380), WindowManager.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.RIGHT, dp(16), dp(16))
+            notifWin.show(dp(380), WindowManager.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END, dp(16), dp(16))
             ui.removeCallbacks(hideNotif)
             ui.postDelayed(hideNotif, 5500)
         }
@@ -448,10 +747,13 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         }
     }
 
-    fun toggleQuick() = if (quickOpen) hideQuick() else {
-        dismissPopup(); hideMenu()
-        quickWin.show(dp(340), WindowManager.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.RIGHT, dp(12), barH + dp(12))
-        quickOpen = true
+    fun toggleQuick(downTime: Long = -1L) {
+        if (quickOpen) hideQuick()
+        else if (!quickWin.dismissedBy(downTime)) {
+            dismissPopup(); hideMenu()
+            quickWin.show(dp(340), WindowManager.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END, dp(12), barH + dp(12))
+            quickOpen = true
+        }
     }
 
     fun hideQuick() {
@@ -501,8 +803,26 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         entries.getOrNull(n)?.let { onBarClick(it.pkg) }
     }
 
-    fun setPanel(on: Boolean) {
-        ShellClient.request("panel", if (on) 2 else 0) { r -> if (r != null) panelOff = !on }
+    fun setPanel(on: Boolean, userInitiated: Boolean = false) {
+        ui.removeCallbacks(panelOffTask)
+        if (on) {
+            if (userInitiated) panelManuallyOn = true
+            panelOff = false
+            phoneBlank.hide()
+            if (panelHwOff) {
+                panelHwOff = false
+                ShellClient.request("panel", 2)
+            }
+        } else {
+            panelManuallyOn = false
+            panelOffUserInitiated = userInitiated
+            panelOff = true
+            // Put the pure black overlay up first so its screenBrightness override settles before
+            // asking the helper to power the physical panel off (otherwise DisplayPowerController
+            // could immediately wake the panel back up).
+            phoneBlank.show()
+            ui.postDelayed(panelOffTask, 200)
+        }
     }
 
     fun menuFor(e: BarEntry): List<MenuItem> {
@@ -575,7 +895,9 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
                 tasks = emptyList()
                 fallbackPkgs = accessibilityPackages()
             } else {
-                val mine = list.filter { it.pkg.isNotEmpty() && it.pkg != "com.miui.home" }
+                val backdropCls = BackdropActivity::class.java.name
+                val backdrop = list.firstOrNull { it.cls == backdropCls }
+                val mine = list.filter { it.pkg.isNotEmpty() && it.pkg != "com.miui.home" && it.cls != backdropCls }
                 val ids = mine.map { it.id }.toSet()
                 order.retainAll(ids)
                 mine.forEach { if (it.id !in order) order.add(it.id) }
@@ -598,6 +920,44 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
                 if (fullscreenId != -1) {
                     val settled = android.os.SystemClock.uptimeMillis() - fullscreenSince > 1500
                     if (fullscreenId !in ids || (settled && topId != fullscreenId)) exitFullscreen()
+                }
+                if (backdrop == null) {
+                    backdropResizeAttempts = 0
+                    backdropReorderAttempts = 0
+                    ensureBackdrop()
+                } else {
+                    val s = screen
+                    val b = backdrop.bounds
+                    val needsResize = b.left > 0 || b.top > 0 || b.right < s.width() || b.bottom < deskArea.height()
+                    if (needsResize && backdropResizeAttempts < 5) {
+                        backdropResizeAttempts++
+                        ShellClient.request("resize", backdrop.id, 0, 0, s.width(), s.height())
+                        svc.scheduleRefresh(150)
+                    } else if (!needsResize) {
+                        backdropResizeAttempts = 0
+                    }
+                    val bi = if (backdrop.visible) list.indexOfFirst { it.id == backdrop.id } else -1
+                    val activeApps = if (bi >= 0) {
+                        mine.filter {
+                            it.visible && it.id in onTop && it.id !in minimized &&
+                                it.bounds.left < s.width() && it.bounds.top < s.height() && !decor.owns(it.id)
+                        }
+                    } else {
+                        emptyList()
+                    }
+                    val covered = activeApps.filter { list.indexOfFirst { w -> w.id == it.id } > bi }
+                    if (covered.isNotEmpty() && backdropReorderAttempts < 5) {
+                        backdropReorderAttempts++
+                        // Only send the backdrop to the bottom when no home launcher sits there to bury/stop it.
+                        if (list.none { it.pkg == "com.miui.home" }) ShellClient.request("hide", backdrop.id, 1)
+                        // A bare reorder can leave the surface on top (see ShellServer.focus); refocus apps bottom-to-top
+                        // to restack surfaces while keeping the exact Z-order and active window.
+                        val above = activeApps.filter { list.indexOfFirst { w -> w.id == it.id } < bi }
+                        (covered.reversed() + above.reversed()).forEach { ShellClient.request("focus", it.id) }
+                        svc.scheduleRefresh(120)
+                    } else if (covered.isEmpty()) {
+                        backdropReorderAttempts = 0
+                    }
                 }
                 tasks = mine.sortedBy { order.indexOf(it.id) }
                 tasks.forEach(::adopt)
@@ -844,6 +1204,21 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
     fun togglePin(pkg: String) {
         val p = Prefs.pinned
         Prefs.pinned = if (pkg in p) p - pkg else p + pkg
+        entries = computeEntries()
+    }
+
+    /** Move a visible pinned app to [toIndex] among the visible pinned apps, preserving uninstalled entries. */
+    fun movePinned(fromPkg: String, toIndex: Int) {
+        val all = Prefs.pinned
+        val visible = all.filter { Apps.get(ctx, it) != null }.toMutableList()
+        val from = visible.indexOf(fromPkg)
+        if (from < 0) return
+        val target = toIndex.coerceIn(0, visible.lastIndex)
+        if (target == from) return
+        visible.removeAt(from)
+        visible.add(target, fromPkg)
+        val hidden = all.filter { Apps.get(ctx, it) == null }
+        Prefs.pinned = visible + hidden
         entries = computeEntries()
     }
 }

@@ -75,7 +75,7 @@ Status key: **Done** = built and seen working · **Built** = implemented, not ye
 | Item | Status | Notes |
 | --- | --- | --- |
 | Entrance animations for panels, hover feedback | Done | |
-| Wallpaper from your own photo | Built | Settings → Look. Untested. |
+| Wallpaper from your own photo | Built | Settings → Wallpaper. Untested. |
 | Accent colour choice | Built | Seven colours. A light theme is still planned. |
 | Taskbar alignment (centre or left) | Built | Auto-hide and reordering pinned apps are still planned. |
 | Open and maximize animations | Planned | |

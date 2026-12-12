@@ -3,16 +3,19 @@ package dev.hyperdesk
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
+import android.content.ContentResolver
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ImageDecoder
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -25,8 +28,16 @@ import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.scale
 import dev.hyperdesk.shell.ShellClient
 import dev.hyperdesk.shell.Task
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import kotlin.math.roundToInt
 
 /**
  * HyperDesk's window frames: title bars (every window), window buttons, resize handles (top window) and all
@@ -66,17 +77,29 @@ class Decor(private val desk: Desk) {
     private val painter by lazy { BarPainter(ctx.resources.displayMetrics.density) }
 
     private companion object {
-        const val L = 1; const val R = 2; const val B = 4
+        const val L = 1; const val R = 2; const val B = 4; const val T = 8
     }
 
     // ---- lifecycle ----
 
     fun start() {
         if (stage != null) return
-        val s = StageView(ctx, painter, barH, desk.deskArea)
+        val s = StageView(ctx, painter, barH) { desk.deskArea }
         // The stage is the one window that is always there (the taskbar goes away in full screen), so it keeps the monitor awake.
         val lp = params(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, 0, 0, touchable = false)
         lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        lp.preferMinimalPostProcessing = true
+        // When running directly on the physical monitor (Android 16 without Bridge), prefer its highest refresh rate.
+        if (desk.display.displayId == desk.captureId) {
+            val cur = desk.display.mode
+            desk.display.supportedModes
+                .filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }
+                .maxByOrNull { it.refreshRate }
+                ?.let {
+                    lp.preferredDisplayModeId = it.modeId
+                    lp.preferredRefreshRate = it.refreshRate
+                }
+        }
         wm.addView(s, lp)
         stage = s
     }
@@ -89,9 +112,19 @@ class Decor(private val desk: Desk) {
         handles.clear()
         stage?.let { remove(it) }
         stage = null
+        hoverId = -1
+        hover = -1
     }
 
-    fun reloadWallpaper() { stage?.reloadWallpaper() }
+    fun reloadWallpaper() {
+        if (Looper.myLooper() == Looper.getMainLooper()) stage?.reloadWallpaper()
+        else handler.post { stage?.reloadWallpaper() }
+    }
+
+    fun reloadAccent() {
+        if (Looper.myLooper() == Looper.getMainLooper()) stage?.reloadAccent()
+        else handler.post { stage?.reloadAccent() }
+    }
 
     /** [list] are the visible windows on the desk, top-most first. */
     fun update(list: List<Task>) {
@@ -183,18 +216,32 @@ class Decor(private val desk: Desk) {
 
     private fun layoutBars() {
         val list = ordered()
+        val topWin = top()
+        val insetTopId = if (topWin != null && desk.helper && !desk.isMaximized(bodyOf(frame(topWin)))) topWin.id else -1
+        val th = dp(10)
+        val inn = th - th / 2
         val want = HashMap<Int, Rect>()
         val offsets = HashMap<Int, Int>()
         for ((i, t) in list.withIndex()) {
             if (!managed(t) || t.id == liftedId || !desk.helper) continue
             val f = frame(t)
-            val barRect = Rect(f.left, f.top, f.right, f.top + barH)
+            // Inset the top resizable window's title bar so a newer BarHit never Z-order-masks the resize handles.
+            val barRect = if (t.id == insetTopId) {
+                Rect(f.left + inn, f.top + inn, f.right - inn, f.top + barH)
+            } else {
+                Rect(f.left, f.top, f.right, f.top + barH)
+            }
             val span = visibleSpan(barRect, list.subList(0, i).map(::frame)) ?: continue
             want[t.id] = Rect(span.first, barRect.top, span.second, barRect.bottom)
             offsets[t.id] = span.first - f.left
         }
         val gone = bars.keys - want.keys
-        for (id in gone) bars.remove(id)?.let(::remove)
+        var hoverCleared = false
+        for (id in gone) {
+            bars.remove(id)?.let(::remove)
+            if (id == hoverId) { hoverId = -1; hover = -1; hoverCleared = true }
+        }
+        if (hoverCleared) pushScene()
         for ((id, r) in want) {
             val f = frame(list.first { it.id == id })
             val existing = bars[id]
@@ -227,15 +274,15 @@ class Decor(private val desk: Desk) {
         if (key == handlesAt && handles.isNotEmpty()) return
         handlesAt = Rect(key)
         if (handles.isEmpty()) {
-            for (edge in intArrayOf(L, R, B, L or B, R or B)) {
+            for (edge in intArrayOf(L, R, T, B, L or T, R or T, L or B, R or B)) {
                 val v = View(ctx)
                 v.pointerIcon = PointerIcon.getSystemIcon(
                     ctx,
                     when (edge) {
                         L, R -> PointerIcon.TYPE_HORIZONTAL_DOUBLE_ARROW
-                        B -> PointerIcon.TYPE_VERTICAL_DOUBLE_ARROW
-                        L or B -> PointerIcon.TYPE_TOP_RIGHT_DIAGONAL_DOUBLE_ARROW
-                        else -> PointerIcon.TYPE_TOP_LEFT_DIAGONAL_DOUBLE_ARROW
+                        T, B -> PointerIcon.TYPE_VERTICAL_DOUBLE_ARROW
+                        L or T, R or B -> PointerIcon.TYPE_TOP_LEFT_DIAGONAL_DOUBLE_ARROW
+                        else -> PointerIcon.TYPE_TOP_RIGHT_DIAGONAL_DOUBLE_ARROW
                     },
                 )
                 v.setOnTouchListener(ResizeListener(edge))
@@ -245,14 +292,23 @@ class Decor(private val desk: Desk) {
         }
         val rect = frame(t)
         val th = dp(10)
-        val c = dp(24)
+        val out = th / 2
+        val inn = th - out
+        // Top corners stay thin vertically (inn inside the bar) so they never overlap the close button or icon.
+        val ct = dp(18)
+        val ctIn = ct - out
+        val cb = dp(24)
+        val cbIn = cb - out
         for ((edge, v) in handles) {
             val p = when (edge) {
-                L -> params(th, rect.height() - barH - c, rect.left - th / 2, rect.top + barH)
-                R -> params(th, rect.height() - barH - c, rect.right - th / 2, rect.top + barH)
-                B -> params(rect.width() - 2 * c, th, rect.left + c, rect.bottom - th / 2)
-                L or B -> params(c, c, rect.left - th / 2, rect.bottom - c + th / 2)
-                else -> params(c, c, rect.right - c + th / 2, rect.bottom - c + th / 2)
+                L -> params(th, (rect.height() - inn - cbIn).coerceAtLeast(1), rect.left - out, rect.top + inn)
+                R -> params(th, (rect.height() - inn - cbIn).coerceAtLeast(1), rect.right - inn, rect.top + inn)
+                T -> params((rect.width() - 2 * ctIn).coerceAtLeast(1), th, rect.left + ctIn, rect.top - out)
+                B -> params((rect.width() - 2 * cbIn).coerceAtLeast(1), th, rect.left + cbIn, rect.bottom - inn)
+                L or T -> params(ct, th, rect.left - out, rect.top - out)
+                R or T -> params(ct, th, rect.right - ctIn, rect.top - out)
+                L or B -> params(cb, cb, rect.left - out, rect.bottom - cbIn)
+                else -> params(cb, cb, rect.right - cbIn, rect.bottom - cbIn)
             }
             v.visibility = View.VISIBLE
             try { wm.updateViewLayout(v, p) } catch (_: Exception) {}
@@ -341,6 +397,10 @@ class Decor(private val desk: Desk) {
 
     /** Invisible hit target over the visible part of one window's title bar. The stage does the drawing. */
     private inner class BarHit(val taskId: Int) : View(ctx) {
+        init {
+            pointerIcon = PointerIcon.getSystemIcon(ctx, PointerIcon.TYPE_ARROW)
+        }
+
         var at = Rect()
         var offsetX = 0
         var fullWidth = 0
@@ -372,7 +432,9 @@ class Decor(private val desk: Desk) {
             val t = (if (e.actionMasked == MotionEvent.ACTION_DOWN) find(taskId) else grabbed) ?: return false
             if (e.actionMasked == MotionEvent.ACTION_DOWN) grabbed = t
             val s = stage ?: return false
-            val slop = ViewConfiguration.get(ctx).scaledTouchSlop
+            val isMouse = e.isFromSource(android.view.InputDevice.SOURCE_MOUSE) ||
+                (e.pointerCount > 0 && e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE)
+            val slop = if (isMouse) dp(3) else ViewConfiguration.get(ctx).scaledTouchSlop
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     if (e.buttonState and MotionEvent.BUTTON_SECONDARY != 0) {
@@ -380,6 +442,12 @@ class Decor(private val desk: Desk) {
                         pressed = 99
                         moved = false
                         desk.showWindowMenu(e.rawX.toInt(), e.rawY.toInt(), t)
+                        return true
+                    }
+                    if (e.buttonState != 0 && e.buttonState and MotionEvent.BUTTON_PRIMARY == 0) {
+                        // Ignore middle-click and side buttons on the title bar.
+                        pressed = 99
+                        moved = false
                         return true
                     }
                     pressed = button(e)
@@ -442,10 +510,13 @@ class Decor(private val desk: Desk) {
                 MotionEvent.ACTION_UP -> {
                     val now = SystemClock.uptimeMillis()
                     when {
-                        pressed >= 0 -> if (button(e) == pressed) when (pressed) {
-                            0 -> desk.minimize(t)
-                            1 -> desk.toggleMaximize(t)
-                            2 -> desk.close(t)
+                        pressed >= 0 -> if (button(e) == pressed) {
+                            performClick()
+                            when (pressed) {
+                                0 -> desk.minimize(t)
+                                1 -> desk.toggleMaximize(t)
+                                2 -> desk.close(t)
+                            }
                         }
                         moved -> {
                             val target = snap ?: cur
@@ -457,7 +528,11 @@ class Decor(private val desk: Desk) {
                             desk.applyBounds(t, bodyOf(target))
                             relayout()
                         }
-                        now - lastUp < 350 -> desk.toggleMaximize(t)
+                        now - lastUp < 350 -> {
+                            performClick()
+                            desk.toggleMaximize(t)
+                        }
+                        else -> performClick()
                     }
                     lastUp = if (moved || pressed >= 0) 0 else now
                     moved = false
@@ -477,6 +552,8 @@ class Decor(private val desk: Desk) {
             }
             return true
         }
+
+        override fun performClick(): Boolean = super.performClick()
     }
 
     // ---- resizing (top window) ----
@@ -494,6 +571,7 @@ class Decor(private val desk: Desk) {
             val s = stage ?: return false
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    if (e.buttonState != 0 && e.buttonState and MotionEvent.BUTTON_PRIMARY == 0) return false
                     val t = top() ?: return false
                     grabbed = t
                     id = t.id
@@ -514,6 +592,7 @@ class Decor(private val desk: Desk) {
                     cur = Rect(start)
                     if (edge and L != 0) cur.left = minOf(start.left + dx, start.right - minW)
                     if (edge and R != 0) cur.right = maxOf(start.right + dx, start.left + minW)
+                    if (edge and T != 0) cur.top = minOf(start.top + dy, start.bottom - minH).coerceAtLeast(0)
                     if (edge and B != 0) cur.bottom = maxOf(start.bottom + dy, start.top + minH).coerceAtMost(wa.bottom)
                     s.outline(cur)
                 }
@@ -526,6 +605,8 @@ class Decor(private val desk: Desk) {
                         s.showProxy(cur, shot, label(t), icon(t), crop = true, naturalW = start.width(), naturalH = start.height() - barH)
                         holdAt(id, cur)
                         desk.applyBounds(t, bodyOf(cur))
+                    } else if (cur == start && e.actionMasked == MotionEvent.ACTION_UP) {
+                        v.performClick()
                     }
                     shot = null
                     relayout()
@@ -607,7 +688,7 @@ class BarPainter(private val d: Float) {
  * desktop: wallpaper wherever no window is, shadows, borders and title bars for the windows (clipped by
  * whatever is stacked above them), and every window transition.
  */
-class StageView(ctx: Context, private val painter: BarPainter, private val barH: Int, private val area: Rect) : View(ctx) {
+class StageView(ctx: Context, private val painter: BarPainter, private val barH: Int, private val deskArea: () -> Rect) : View(ctx) {
     /** [plain] windows are not managed by us yet: keep the wallpaper off them but draw no chrome. */
     class Win(
         val rect: Rect, val label: String, val icon: Bitmap?, val top: Boolean, val plain: Boolean = false,
@@ -615,6 +696,8 @@ class StageView(ctx: Context, private val painter: BarPainter, private val barH:
     )
 
     private val d = ctx.resources.displayMetrics.density
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val area = Rect(deskArea())
     private var wins: List<Win> = emptyList()
 
     // The proxy: a stand-in for one window, drawn from its snapshot.
@@ -631,7 +714,9 @@ class StageView(ctx: Context, private val painter: BarPainter, private val barH:
     private var snap: Rect? = null
     private var outline: Rect? = null
 
-    private var wallpaper: Bitmap = Wallpaper.render(area.width(), area.height(), Prefs.wallpaper)
+    private var wallpaper: Bitmap? = null
+    private var wallpaperGen = 0
+    private var detached = false
     private val body = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF16181C.toInt() }
     private val shadow = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF000000.toInt(); setShadowLayer(30 * d, 0f, 10 * d, 0x8C000000.toInt()) }
     private val lift = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF000000.toInt(); setShadowLayer(48 * d, 0f, 18 * d, 0xB3000000.toInt()) }
@@ -641,12 +726,67 @@ class StageView(ctx: Context, private val painter: BarPainter, private val barH:
     private val bmp = Paint(Paint.FILTER_BITMAP_FLAG)
     private val sizeText = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 13 * d; textAlign = Paint.Align.CENTER }
     private val f = RectF()
+    private val srcRect = Rect()
+    private val dstRect = RectF()
 
-    fun reloadWallpaper() {
+    init {
+        loadWallpaper()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        detached = false
+    }
+
+    override fun onDetachedFromWindow() {
+        detached = true
+        wallpaperGen++
+        super.onDetachedFromWindow()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        val next = deskArea()
+        if (next != area && next.width() > 0 && next.height() > 0) {
+            area.set(next)
+            loadWallpaper()
+        }
+    }
+
+    fun reloadAccent() {
         ghostFill.color = (Prefs.accent and 0x00FFFFFF) or 0x24000000
         ghostLine.color = Prefs.accent
-        wallpaper = Wallpaper.render(area.width(), area.height(), Prefs.wallpaper)
         invalidate()
+    }
+
+    fun reloadWallpaper() {
+        val next = deskArea()
+        if (next.width() > 0 && next.height() > 0) area.set(next)
+        ghostFill.color = (Prefs.accent and 0x00FFFFFF) or 0x24000000
+        ghostLine.color = Prefs.accent
+        loadWallpaper()
+    }
+
+    private fun loadWallpaper() {
+        val w = area.width()
+        val h = area.height()
+        if (w <= 0 || h <= 0) return
+        val preset = Prefs.wallpaper
+        val gen = ++wallpaperGen
+        if (preset != -1) {
+            wallpaper = Wallpaper.renderPreset(w, h, preset)
+            invalidate()
+        } else {
+            Wallpaper.executor.execute {
+                val rendered = Wallpaper.render(w, h, preset)
+                mainHandler.post {
+                    if (gen == wallpaperGen && !detached) {
+                        wallpaper = rendered
+                        invalidate()
+                    }
+                }
+            }
+        }
     }
 
     fun setScene(w: List<Win>) { wins = w; invalidate() }
@@ -716,7 +856,17 @@ class StageView(ctx: Context, private val painter: BarPainter, private val barH:
         c.save()
         c.clipRect(area)
         for (w in wins) c.clipOutRect(w.rect)
-        c.drawBitmap(wallpaper, area.left.toFloat(), area.top.toFloat(), null)
+        val wp = wallpaper
+        if (wp != null) {
+            if (wp.width == area.width() && wp.height == area.height()) {
+                c.drawBitmap(wp, area.left.toFloat(), area.top.toFloat(), null)
+            } else {
+                dstRect.set(area)
+                c.drawBitmap(wp, null, dstRect, bmp)
+            }
+        } else {
+            c.drawColor(0xFF0A0B0E.toInt())
+        }
         c.restore()
 
         // Chrome for each window, bottom-most first, never painting over a window stacked above it.
@@ -748,12 +898,17 @@ class StageView(ctx: Context, private val painter: BarPainter, private val barH:
                 if (crop && naturalW > 0 && naturalH > 0) {
                     val w = minOf(naturalW.toFloat(), p.width())
                     val h = minOf(naturalH.toFloat(), p.bottom - top)
-                    val src = Rect(0, 0, (s.width * w / naturalW).toInt(), (s.height * h / naturalH).toInt())
-                    c.drawBitmap(s, src, RectF(p.left, top, p.left + w, top + h), bmp)
-                } else c.drawBitmap(s, null, RectF(p.left, top, p.right, p.bottom), bmp)
+                    srcRect.set(0, 0, (s.width * w / naturalW).toInt(), (s.height * h / naturalH).toInt())
+                    dstRect.set(p.left, top, p.left + w, top + h)
+                    c.drawBitmap(s, srcRect, dstRect, bmp)
+                } else {
+                    dstRect.set(p.left, top, p.right, p.bottom)
+                    c.drawBitmap(s, null, dstRect, bmp)
+                }
             } else icon?.let {
                 val z = 56 * d
-                c.drawBitmap(it, null, RectF(p.centerX() - z / 2, p.centerY() - z / 2, p.centerX() + z / 2, p.centerY() + z / 2), bmp)
+                dstRect.set(p.centerX() - z / 2, p.centerY() - z / 2, p.centerX() + z / 2, p.centerY() + z / 2)
+                c.drawBitmap(it, null, dstRect, bmp)
             }
             painter.draw(c, p.left, p.top, p.width(), barH.toFloat(), label, icon, false, 0f, -1)
             f.set(p)
@@ -779,31 +934,90 @@ class StageView(ctx: Context, private val painter: BarPainter, private val barH:
 object Wallpaper {
     val names = listOf("Ember", "Aurora", "Graphite", "Dusk")
 
-    val photo: java.io.File get() = java.io.File(Prefs.files, "wallpaper.jpg")
+    val executor: ExecutorService = Executors.newSingleThreadExecutor { r -> Thread(r, "hyperdesk-wallpaper").apply { isDaemon = true } }
 
-    /** The user's own picture, centre-cropped to the screen and darkened a little so windows and text stand out. */
-    private fun photo(w: Int, h: Int): Bitmap? = try {
-        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        android.graphics.BitmapFactory.decodeFile(photo.path, bounds)
-        var sample = 1
-        while (bounds.outWidth / (sample * 2) >= w && bounds.outHeight / (sample * 2) >= h) sample *= 2
-        val src = android.graphics.BitmapFactory.decodeFile(photo.path, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val scale = maxOf(w / src.width.toFloat(), h / src.height.toFloat())
-        val dw = src.width * scale
-        val dh = src.height * scale
-        val c = Canvas(out)
-        c.drawBitmap(src, null, RectF((w - dw) / 2, (h - dh) / 2, (w + dw) / 2, (h + dh) / 2), Paint(Paint.FILTER_BITMAP_FLAG))
-        c.drawColor(0x33000000)
-        out
-    } catch (t: Throwable) { null }
+    val photo: File get() = File(Prefs.files, "wallpaper.jpg")
 
-    fun render(w: Int, h: Int, preset: Int): Bitmap {
-        if (preset == -1 && photo.exists()) photo(w, h)?.let { return it }
+    /**
+     * Copy [uri] to a temporary file, verify that Android can decode it as an image, and atomically replace [photo].
+     * Leaves any existing wallpaper photo untouched if copying or decoding fails.
+     */
+    fun importPhoto(cr: ContentResolver, uri: Uri): Boolean {
+        val tmp = File(Prefs.files, "wallpaper.tmp")
+        return try {
+            val copied = cr.openInputStream(uri)?.use { input ->
+                tmp.outputStream().use { output -> input.copyTo(output) }
+                true
+            } ?: false
+            if (!copied || tmp.length() == 0L) {
+                tmp.delete()
+                return false
+            }
+            val check = renderPhoto(64, 64, tmp)
+            if (check == null) {
+                tmp.delete()
+                return false
+            }
+            check.recycle()
+            try {
+                Files.move(tmp.toPath(), photo.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: Exception) {
+                Files.move(tmp.toPath(), photo.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+            true
+        } catch (_: Throwable) {
+            tmp.delete()
+            false
+        }
+    }
+
+    /**
+     * Decode [file] with EXIF orientation applied, centre-cropped to [w] × [h], over an opaque base and darkened
+     * slightly so windows and text stand out. Returns null if the file is missing or cannot be decoded.
+     */
+    fun renderPhoto(w: Int, h: Int, file: File = photo): Bitmap? {
+        if (!file.exists()) return null
+        val tw = maxOf(1, w)
+        val th = maxOf(1, h)
+        return try {
+            val source = ImageDecoder.createSource(file)
+            val src = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                val iw = info.size.width
+                val ih = info.size.height
+                if (iw > 0 && ih > 0) {
+                    val scale = maxOf(tw / iw.toFloat(), th / ih.toFloat())
+                    if (scale < 1f) {
+                        decoder.setTargetSize(maxOf(1, (iw * scale).roundToInt()), maxOf(1, (ih * scale).roundToInt()))
+                    }
+                }
+            }
+            try {
+                if (src.width <= 0 || src.height <= 0) return null
+                val out = createBitmap(tw, th)
+                val scale = maxOf(tw / src.width.toFloat(), th / src.height.toFloat())
+                val dw = src.width * scale
+                val dh = src.height * scale
+                val c = Canvas(out)
+                c.drawColor(Color.BLACK)
+                c.drawBitmap(src, null, RectF((tw - dw) / 2, (th - dh) / 2, (tw + dw) / 2, (th + dh) / 2), Paint(Paint.FILTER_BITMAP_FLAG))
+                c.drawColor(0x33000000)
+                out
+            } finally {
+                src.recycle()
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun renderPreset(w: Int, h: Int, preset: Int): Bitmap {
+        val tw = maxOf(1, w)
+        val th = maxOf(1, h)
         // Rendered at reduced size and scaled up: it is all smooth gradients.
-        val sw = maxOf(1, w / 4)
-        val sh = maxOf(1, h / 4)
-        val small = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888)
+        val sw = maxOf(1, tw / 4)
+        val sh = maxOf(1, th / 4)
+        val small = createBitmap(sw, sh)
         val c = Canvas(small)
         val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG)
         fun base(a: Int, b: Int) {
@@ -820,6 +1034,13 @@ object Wallpaper {
             3 -> { base(0xFF140B1E.toInt(), 0xFF06040A.toInt()); glow(0.15f, 0.15f, 0.5f, 0x66A855F7); glow(0.9f, 0.85f, 0.55f, 0x59EC4899); glow(0.5f, 0.6f, 0.35f, 0x263B82F6) }
             else -> { base(0xFF0B1020.toInt(), 0xFF05060A.toInt()); glow(0.22f, 0.95f, 0.55f, 0x59FF6900); glow(0.85f, 0.05f, 0.5f, 0x664A3AFF); glow(0.55f, 0.55f, 0.4f, 0x26147A8C) }
         }
-        return Bitmap.createScaledBitmap(small, w, h, true)
+        val scaled = small.scale(tw, th)
+        if (scaled !== small) small.recycle()
+        return scaled
+    }
+
+    fun render(w: Int, h: Int, preset: Int): Bitmap {
+        if (preset == -1) renderPhoto(w, h)?.let { return it }
+        return renderPreset(w, h, preset)
     }
 }

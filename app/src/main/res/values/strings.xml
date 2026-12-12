@@ -1,4 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="service_description">Draws the taskbar and start menu on an external monitor, tracks open windows there and handles desktop keyboard shortcuts. It does not read or store screen content.</string>
+    <string name="touchpad_connect_monitor">Connect a monitor to use the phone as a touchpad.</string>
+    <string name="touchpad_helper_not_running">The window helper is not running. Start it in HyperDesk settings.</string>
+    <string name="touchpad_instructions">Touchpad\n\nTap to click · double-tap and hold to drag\nTwo fingers to scroll · two-finger tap to right-click</string>
+    <string name="touchpad_mouse_error">Could not create the virtual mouse.</string>
+    <string name="phone_blank_hint">Double-tap to wake phone screen</string>
 </resources>

@@ -3,6 +3,7 @@ package dev.hyperdesk
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import androidx.core.net.toUri
 
 /** The non-app results of the start menu's search box: sums, phone settings pages, and the web. */
 object Search {
@@ -18,6 +19,7 @@ object Search {
         "Storage" to Settings.ACTION_INTERNAL_STORAGE_SETTINGS,
         "Date and time" to Settings.ACTION_DATE_SETTINGS,
         "Language and keyboard" to Settings.ACTION_INPUT_METHOD_SETTINGS,
+        "Physical keyboard" to Settings.ACTION_HARD_KEYBOARD_SETTINGS,
         "Developer options" to Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS,
         "Accessibility" to Settings.ACTION_ACCESSIBILITY_SETTINGS,
     )
@@ -45,10 +47,10 @@ object Search {
         val looksLikeUrl = !q.contains(' ') && Regex("^[\\w-]+(\\.[\\w-]+)+(/.*)?$").matches(q.removePrefix("https://").removePrefix("http://"))
         if (looksLikeUrl) {
             val url = if (q.startsWith("http")) q else "https://$q"
-            out += Result(Icon.Globe, "Open $q", "Website") { d -> d.startOnDesk(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+            out += Result(Icon.Globe, "Open $q", "Website") { d -> d.startOnDesk(Intent(Intent.ACTION_VIEW, url.toUri())) }
         }
         out += Result(Icon.Globe, "Search the web for “$q”", "Web") { d ->
-            d.startOnDesk(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(q))))
+            d.startOnDesk(Intent(Intent.ACTION_VIEW, ("https://www.google.com/search?q=" + Uri.encode(q)).toUri()))
         }
         return out
     }

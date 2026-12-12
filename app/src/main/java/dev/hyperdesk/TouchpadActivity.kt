@@ -27,6 +27,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import dev.hyperdesk.shell.ShellClient
 import dev.hyperdesk.shell.ShellServer.Pointer
+import java.lang.ref.WeakReference
 
 /**
  * Turns the phone's screen into a touchpad and keyboard for the monitor.
@@ -37,15 +38,15 @@ class TouchpadActivity : Activity() {
         private const val BTN_LEFT = 272
         private const val BTN_RIGHT = 273
 
-        @Volatile private var instance: TouchpadActivity? = null
+        @Volatile private var instance: WeakReference<TouchpadActivity>? = null
 
         /** Bring the touchpad to the front on the phone with its keyboard up. */
         fun showKeyboard(ctx: Context) {
-            val a = instance
+            val a = instance?.get()
             if (a != null && a.resumed) a.setKeyboard(true) else open(ctx, keyboard = true)
         }
 
-        fun hideKeyboard() { instance?.setKeyboard(false) }
+        fun hideKeyboard() { instance?.get()?.setKeyboard(false) }
 
         fun open(ctx: Context, keyboard: Boolean = false) {
             val i = Intent(ctx, TouchpadActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("keyboard", keyboard)
@@ -56,6 +57,8 @@ class TouchpadActivity : Activity() {
     }
 
     private lateinit var typer: EditText
+    private var padView: PadView? = null
+    private val holdButtons = ArrayList<HoldButton>()
     private var status: TextView? = null
     private var dim = true
     private var resumed = false
@@ -68,11 +71,13 @@ class TouchpadActivity : Activity() {
 
     override fun onPause() {
         resumed = false
+        padView?.release()
+        holdButtons.forEach { it.release() }
         super.onPause()
     }
 
     override fun onDestroy() {
-        if (instance === this) instance = null
+        if (instance?.get() === this) instance = null
         super.onDestroy()
     }
 
@@ -93,7 +98,7 @@ class TouchpadActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Prefs.init(this)
-        instance = this
+        instance = WeakReference(this)
         wantKeyboard = intent.getBooleanExtra("keyboard", false)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
@@ -103,24 +108,18 @@ class TouchpadActivity : Activity() {
         root.setPadding(dp(12), dp(12), dp(12), dp(12))
 
         val pad = PadView(this)
+        padView = pad
         root.addView(pad, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
         val buttons = LinearLayout(this)
         buttons.orientation = LinearLayout.HORIZONTAL
         fun button(text: String, weight: Float, onTouch: ((Boolean) -> Unit)? = null, onClick: (() -> Unit)? = null): TextView {
-            val b = TextView(this)
+            val b = if (onTouch != null) HoldButton(this, onTouch).also(holdButtons::add) else TextView(this)
             b.text = text
             b.gravity = Gravity.CENTER
             b.setTextColor(0xFFB8BDC6.toInt())
             b.textSize = 14f
             b.background = GradientDrawable().apply { setColor(0xFF15171B.toInt()); cornerRadius = dp(14).toFloat(); setStroke(dp(1), 0x24FFFFFF) }
-            if (onTouch != null) b.setOnTouchListener { v, e ->
-                when (e.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> { v.alpha = 0.6f; onTouch(true) }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { v.alpha = 1f; onTouch(false) }
-                }
-                true
-            }
             if (onClick != null) b.setOnClickListener { onClick() }
             val lp = LinearLayout.LayoutParams(0, dp(58), weight)
             lp.setMargins(dp(4), dp(10), dp(4), 0)
@@ -199,24 +198,52 @@ class TouchpadActivity : Activity() {
         if (wantKeyboard) { wantKeyboard = false; setKeyboard(true) }
         val d = desk()
         when {
-            d == null -> status?.text = "Connect a monitor to use the phone as a touchpad."
-            !ShellClient.connected -> status?.text = "The window helper is not running. Start it in HyperDesk settings."
+            d == null -> status?.setText(R.string.touchpad_connect_monitor)
+            !ShellClient.connected -> status?.setText(R.string.touchpad_helper_not_running)
             else -> {
-                status?.text = "Touchpad\n\nTap to click · double-tap and hold to drag\nTwo fingers to scroll · two-finger tap to right-click"
-                ShellClient.request("pointer_start", d.id) { r -> if (r == null) status?.text = "Could not create the virtual mouse." }
+                status?.setText(R.string.touchpad_instructions)
+                ShellClient.request("pointer_start", d.id) { r -> if (r == null) status?.setText(R.string.touchpad_mouse_error) }
             }
         }
     }
 
-    /** The touch surface. Relative motion with a little acceleration, so slow moves are precise and flicks cover the monitor. */
+    private class HoldButton(ctx: Context, private val onHold: (Boolean) -> Unit) : TextView(ctx) {
+        private var held = false
+
+        fun release() {
+            if (!held) return
+            held = false
+            alpha = 1f
+            onHold(false)
+        }
+
+        override fun onTouchEvent(e: MotionEvent): Boolean {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> if (!held) { held = true; alpha = 0.6f; onHold(true) }
+                MotionEvent.ACTION_UP -> { release(); performClick() }
+                MotionEvent.ACTION_CANCEL -> release()
+            }
+            return true
+        }
+
+        override fun performClick(): Boolean = super.performClick()
+    }
+
+    /** The touch surface. Relative motion with optional acceleration, using unbuffered touch dispatch for lower latency. */
     private inner class PadView(ctx: Context) : View(ctx) {
         private val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x24FFFFFF; style = Paint.Style.STROKE; strokeWidth = dp(1).toFloat() }
         private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF0B0C0E.toInt() }
         private val slop = ViewConfiguration.get(ctx).scaledTouchSlop
+        private val moveThreshold = dp(3).toFloat()
+        private var downX = 0f
+        private var downY = 0f
         private var lastX = 0f
         private var lastY = 0f
         private var downTime = 0L
+        private var lastMoveTime = 0L
+        private var smoothSpeed = 0f
         private var moved = false
+        private var tapped = true
         private var fingers = 0
         private var maxFingers = 0
         private var lastTapUp = 0L
@@ -226,11 +253,26 @@ class TouchpadActivity : Activity() {
         private var remX = 0f
         private var remY = 0f
 
+        private val bounds = RectF()
+
+        init {
+            requestUnbufferedDispatch(android.view.InputDevice.SOURCE_CLASS_POINTER)
+        }
+
+        fun release() {
+            if (dragging) {
+                dragging = false
+                ShellClient.pointer(Pointer.BUTTON, BTN_LEFT, 0)
+            }
+            fingers = 0
+            smoothSpeed = 0f
+        }
+
         override fun onDraw(c: Canvas) {
-            val r = RectF(0f, 0f, width.toFloat(), height.toFloat())
-            c.drawRoundRect(r, dp(22).toFloat(), dp(22).toFloat(), fill)
-            r.inset(dp(1).toFloat(), dp(1).toFloat())
-            c.drawRoundRect(r, dp(22).toFloat(), dp(22).toFloat(), outline)
+            bounds.set(0f, 0f, width.toFloat(), height.toFloat())
+            c.drawRoundRect(bounds, dp(22).toFloat(), dp(22).toFloat(), fill)
+            bounds.inset(dp(1).toFloat(), dp(1).toFloat())
+            c.drawRoundRect(bounds, dp(22).toFloat(), dp(22).toFloat(), outline)
         }
 
         private fun centroid(e: MotionEvent): Pair<Float, Float> {
@@ -243,9 +285,13 @@ class TouchpadActivity : Activity() {
             val now = SystemClock.uptimeMillis()
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    downX = e.x; downY = e.y
                     lastX = e.x; lastY = e.y
                     downTime = now
+                    lastMoveTime = e.eventTime
+                    smoothSpeed = 0f
                     moved = false
+                    tapped = true
                     fingers = 1; maxFingers = 1
                     remX = 0f; remY = 0f
                     // A second touch right after a tap starts a drag.
@@ -261,17 +307,28 @@ class TouchpadActivity : Activity() {
                     val skip = if (e.actionMasked == MotionEvent.ACTION_POINTER_UP) e.actionIndex else -1
                     var x = 0f; var y = 0f; var n = 0
                     for (i in 0 until e.pointerCount) if (i != skip) { x += e.getX(i); y += e.getY(i); n++ }
-                    if (n > 0) { lastX = x / n; lastY = y / n }
+                    if (n > 0) {
+                        val cx = x / n
+                        val cy = y / n
+                        lastX = cx; lastY = cy
+                        // Keep tap detection anchored to the current multi-finger centroid so two-finger taps work.
+                        if (tapped) { downX = cx; downY = cy }
+                    }
+                    lastMoveTime = e.eventTime
+                    smoothSpeed = 0f
                     scrollX = 0f; scrollY = 0f
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val (x, y) = centroid(e)
                     val dx = x - lastX
                     val dy = y - lastY
-                    if (!moved && kotlin.math.hypot(e.x - lastX, e.y - lastY) < slop && e.pointerCount == 1 && kotlin.math.hypot(dx, dy) < slop) return true
-                    moved = true
-                    lastX = x; lastY = y
+                    if (tapped && kotlin.math.hypot(x - downX, y - downY) >= slop) tapped = false
                     if (e.pointerCount >= 2) {
+                        // Ignore micro-jitter while a two-finger tap is still within touch slop.
+                        if (tapped) return true
+                        moved = true
+                        lastX = x; lastY = y
+                        lastMoveTime = e.eventTime
                         // Natural scrolling: content follows the fingers.
                         scrollX += dx; scrollY += dy
                         val step = dp(14).toFloat()
@@ -283,8 +340,19 @@ class TouchpadActivity : Activity() {
                             scrollX -= h * step
                         }
                     } else {
-                        val speed = kotlin.math.hypot(dx, dy) / resources.displayMetrics.density
-                        val gain = (1.3f + speed * 0.09f).coerceAtMost(4.2f)
+                        if (!moved && kotlin.math.hypot(dx, dy) < moveThreshold) return true
+                        moved = true
+                        lastX = x; lastY = y
+                        val dt = (e.eventTime - lastMoveTime).coerceIn(2L, 50L)
+                        lastMoveTime = e.eventTime
+                        val gain = if (Prefs.mouseAcceleration) {
+                            // Normalize by event interval so unbuffered high-rate touch events keep proper acceleration.
+                            val instSpeed = (kotlin.math.hypot(dx, dy) / resources.displayMetrics.density) * (16.6f / dt)
+                            smoothSpeed = if (smoothSpeed == 0f) instSpeed else smoothSpeed * 0.6f + instSpeed * 0.4f
+                            (1.3f + smoothSpeed * 0.09f).coerceAtMost(4.2f)
+                        } else {
+                            1.5f
+                        }
                         remX += dx * gain
                         remY += dy * gain
                         val ix = remX.toInt()
@@ -302,16 +370,20 @@ class TouchpadActivity : Activity() {
                         ShellClient.pointer(Pointer.BUTTON, BTN_LEFT, 0)
                         // A quick second tap with no movement is a double-click: the press above plus this release was click two.
                         lastTapUp = 0
-                    } else if (!moved && now - downTime < 260 && e.actionMasked == MotionEvent.ACTION_UP) {
+                    } else if (tapped && now - downTime < 260 && e.actionMasked == MotionEvent.ACTION_UP) {
+                        performClick()
                         val button = if (maxFingers >= 2) BTN_RIGHT else BTN_LEFT
                         ShellClient.pointer(Pointer.BUTTON, button, 1)
                         ShellClient.pointer(Pointer.BUTTON, button, 0)
                         lastTapUp = if (maxFingers >= 2) 0 else now
                     }
                     fingers = 0
+                    smoothSpeed = 0f
                 }
             }
             return true
         }
+
+        override fun performClick(): Boolean = super.performClick()
     }
 }

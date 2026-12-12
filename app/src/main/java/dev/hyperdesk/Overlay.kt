@@ -1,8 +1,11 @@
 package dev.hyperdesk
 
+import android.content.Context
 import android.graphics.PixelFormat
 import android.view.MotionEvent
+import android.view.View
 import android.view.WindowManager
+import android.widget.FrameLayout
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.ComposeView
 import androidx.lifecycle.Lifecycle
@@ -29,10 +32,31 @@ class OverlayWindow(
         override val savedStateRegistry: SavedStateRegistry get() = controller.savedStateRegistry
     }
 
-    private var view: ComposeView? = null
+    private class OutsideTouchContainer(ctx: Context, private val onOutside: (Long) -> Unit) : FrameLayout(ctx) {
+        override fun onTouchEvent(e: MotionEvent): Boolean {
+            if (e.action == MotionEvent.ACTION_OUTSIDE) {
+                onOutside.invoke(e.eventTime)
+                performClick()
+                return true
+            }
+            return super.onTouchEvent(e)
+        }
+
+        override fun performClick(): Boolean = super.performClick()
+    }
+
+    private var view: View? = null
     private var owner: Owner? = null
 
     val showing get() = view != null
+
+    /** `MotionEvent.eventTime` of the last `ACTION_OUTSIDE` received by this window. */
+    var lastOutsideEventTime: Long = -1L
+        private set
+
+    /** True if this window was dismissed by the pointer-down gesture at [downTime]. */
+    fun dismissedBy(downTime: Long): Boolean =
+        downTime != -1L && lastOutsideEventTime == downTime
 
     fun show(width: Int, height: Int, gravity: Int, x: Int, y: Int, keepScreenOn: Boolean = false) {
         if (view != null) return
@@ -43,10 +67,23 @@ class OverlayWindow(
         v.setViewTreeLifecycleOwner(o)
         v.setViewTreeSavedStateRegistryOwner(o)
         v.setContent { DeskTheme { content() } }
-        if (onOutside != null) {
-            v.setOnTouchListener { _, e ->
-                if (e.action == MotionEvent.ACTION_OUTSIDE) { onOutside.invoke(); true } else false
+        val root: View = if (onOutside != null) {
+            OutsideTouchContainer(desk.ctx) { time ->
+                lastOutsideEventTime = time
+                onOutside.invoke()
+            }.apply {
+                setViewTreeLifecycleOwner(o)
+                setViewTreeSavedStateRegistryOwner(o)
+                addView(
+                    v,
+                    FrameLayout.LayoutParams(
+                        if (width == WindowManager.LayoutParams.WRAP_CONTENT) FrameLayout.LayoutParams.WRAP_CONTENT else FrameLayout.LayoutParams.MATCH_PARENT,
+                        if (height == WindowManager.LayoutParams.WRAP_CONTENT) FrameLayout.LayoutParams.WRAP_CONTENT else FrameLayout.LayoutParams.MATCH_PARENT,
+                    ),
+                )
             }
+        } else {
+            v
         }
         var flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
@@ -63,8 +100,9 @@ class OverlayWindow(
         lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         lp.title = "HyperDesk"
         try {
-            desk.wm.addView(v, lp)
-            view = v
+            desk.wm.addView(root, lp)
+            lastOutsideEventTime = -1L
+            view = root
             owner = o
         } catch (e: Exception) {
             android.util.Log.w("HyperDesk", "addView failed", e)

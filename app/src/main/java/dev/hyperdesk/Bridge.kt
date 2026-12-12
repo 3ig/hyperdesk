@@ -39,6 +39,14 @@ class Bridge(private val svc: DeskService, val monitor: Display, private val cha
     private val height get() = wm.maximumWindowMetrics.bounds.height()
     private val dpi get() = ctx.resources.displayMetrics.densityDpi
 
+    /** Highest refresh-rate mode that keeps the monitor's current physical resolution. */
+    private fun bestMode(): Display.Mode? {
+        val cur = monitor.mode
+        return monitor.supportedModes
+            .filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }
+            .maxByOrNull { it.refreshRate }
+    }
+
     fun start() = addWindow()
 
     private fun addWindow() {
@@ -83,6 +91,11 @@ class Bridge(private val svc: DeskService, val monitor: Display, private val cha
         )
         lp.setFitInsetsTypes(0)
         lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        lp.preferMinimalPostProcessing = true
+        bestMode()?.let {
+            lp.preferredDisplayModeId = it.modeId
+            lp.preferredRefreshRate = it.refreshRate
+        }
         lp.title = "HyperDesk bridge"
         lp.windowAnimations = 0
         try {

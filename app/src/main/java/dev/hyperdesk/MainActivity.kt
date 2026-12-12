@@ -10,16 +10,21 @@ import android.provider.Settings
 import android.view.Display
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.core.net.toUri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -32,9 +37,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -42,20 +52,30 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.hyperdesk.shell.ShellClient
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.layout.aspectRatio
+import kotlin.math.roundToInt
 
 object Sys {
     private val FLAGS = listOf("force_desktop_mode_on_external_displays", "enable_freeform_support", "force_resizable_activities")
@@ -128,22 +148,49 @@ class MainActivity : ComponentActivity() {
             askNotifications.launch(android.Manifest.permission.POST_NOTIFICATIONS)
         }
     }
-    private var onPhotoPicked: (() -> Unit)? = null
+    private var wallpaper by mutableIntStateOf(0)
+    private var photoVersion by mutableIntStateOf(0)
+    private var photoBusy by mutableStateOf(false)
+    private var photoError by mutableStateOf("")
     private val pickPhoto = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
-            try {
-                contentResolver.openInputStream(uri)?.use { input -> Wallpaper.photo.outputStream().use { input.copyTo(it) } }
-                Prefs.wallpaper = -1
-                DeskService.instance?.desk?.decor?.reloadWallpaper()
-                onPhotoPicked?.invoke()
-            } catch (_: Exception) {
+            photoBusy = true
+            photoError = ""
+            val cr = applicationContext.contentResolver
+            Wallpaper.executor.execute {
+                val ok = Wallpaper.importPhoto(cr, uri)
+                if (ok) {
+                    Prefs.wallpaper = -1
+                    DeskService.instance?.desk?.decor?.reloadWallpaper()
+                }
+                runOnUiThread {
+                    photoBusy = false
+                    if (ok) {
+                        wallpaper = -1
+                        photoVersion++
+                        photoError = ""
+                    } else {
+                        photoError = "Could not load that image. Choose a JPEG, PNG, WebP or HEIF photo."
+                    }
+                }
             }
+        }
+    }
+
+    private fun launchPhotoPicker() {
+        if (photoBusy) return
+        photoError = ""
+        try {
+            pickPhoto.launch("image/*")
+        } catch (_: Exception) {
+            photoError = "No photo picker is available on this device."
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Prefs.init(this)
+        wallpaper = Prefs.wallpaper
         window.decorView.postDelayed({ Sys.ensureServiceBound(this) }, 2500)
         // Someone who already has everything working does not need the guide.
         if (!Prefs.onboarded && Sys.canWrite(this) && Sys.flagsOn(this) && Sys.serviceOn(this) && ShellClient.connected) Prefs.onboarded = true
@@ -168,6 +215,7 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
+    @OptIn(ExperimentalLayoutApi::class)
     @Composable
     private fun SettingsScreen() {
         var flags by remember { mutableStateOf(Sys.flagsOn(this)) }
@@ -176,15 +224,32 @@ class MainActivity : ComponentActivity() {
         var running by remember { mutableStateOf(DeskService.instance != null) }
         var monitor by remember { mutableStateOf<String?>(null) }
         var autoMouse by remember { mutableStateOf(Prefs.autoMouse) }
+        var mouseSensitivity by remember {
+            mutableIntStateOf(
+                if (Prefs.hasMouseSensitivity) Prefs.mouseSensitivity
+                else Mouse.readSystemSensitivity(this),
+            )
+        }
+        var mouseAcceleration by remember {
+            mutableStateOf(
+                if (Prefs.hasMouseAcceleration) Prefs.mouseAcceleration
+                else Mouse.readSystemAcceleration(this),
+            )
+        }
         var panelOff by remember { mutableStateOf(Prefs.panelOff) }
-        var wallpaper by remember { mutableStateOf(Prefs.wallpaper) }
         var scale by remember { mutableStateOf(Prefs.scale) }
         var accent by remember { mutableStateOf(Prefs.accent) }
         var taskbarLeft by remember { mutableStateOf(Prefs.taskbarLeft) }
         var dockDnd by remember { mutableStateOf(Prefs.dockDnd) }
-        var photoVersion by remember { mutableStateOf(0) }
-        onPhotoPicked = { wallpaper = -1; photoVersion++ }
-        val photoPreview = remember(photoVersion) { if (Wallpaper.photo.exists()) Wallpaper.render(480, 200, -1).asImageBitmap() else null }
+        var suppressVibration by remember { mutableStateOf(Prefs.suppressVibration) }
+        var preferUsbAudio by remember { mutableStateOf(Prefs.preferUsbAudio) }
+        var usbRoutingOff by remember { mutableStateOf(Audio.usbRoutingDisabled(this)) }
+        var photoPreview by remember { mutableStateOf<ImageBitmap?>(null) }
+        var photoChecked by remember { mutableStateOf(!Wallpaper.photo.exists()) }
+        LaunchedEffect(photoVersion) {
+            photoPreview = withContext(Dispatchers.IO) { Wallpaper.renderPhoto(480, 200)?.asImageBitmap() }
+            photoChecked = true
+        }
         var autoTouchpad by remember { mutableStateOf(Prefs.autoTouchpad) }
         var autoKeyboard by remember { mutableStateOf(Prefs.autoKeyboard) }
         var notifications by remember { mutableStateOf(Prefs.notifications) }
@@ -193,6 +258,50 @@ class MainActivity : ComponentActivity() {
         var port by remember { mutableStateOf("") }
         val canWrite = Sys.canWrite(this)
 
+        var audioError by remember { mutableStateOf("") }
+        var kbdError by remember { mutableStateOf("") }
+        var expandedKbd by remember { mutableStateOf<String?>(null) }
+        var kbdQuery by remember { mutableStateOf("") }
+        var defaultKbdLayout by remember { mutableStateOf(Prefs.defaultKeyboardLayout) }
+        LaunchedEffect(helper) {
+            audioError = ""
+            kbdError = ""
+            Audio.refresh(this@MainActivity)
+            Keyboard.refresh(this@MainActivity)
+            usbRoutingOff = Audio.usbRoutingDisabled(this@MainActivity)
+            if (helper && Prefs.hasMouseSettings) {
+                DeskService.instance?.desk?.applyMouse() ?: Mouse.apply()
+            }
+        }
+        DisposableEffect(Unit) {
+            val am = getSystemService(android.media.AudioManager::class.java)
+            val im = getSystemService(android.hardware.input.InputManager::class.java)
+            val cb = object : android.media.AudioDeviceCallback() {
+                override fun onAudioDevicesAdded(added: Array<out android.media.AudioDeviceInfo>) = Audio.refresh(this@MainActivity)
+                override fun onAudioDevicesRemoved(removed: Array<out android.media.AudioDeviceInfo>) = Audio.refresh(this@MainActivity)
+            }
+            val inputCb = object : android.hardware.input.InputManager.InputDeviceListener {
+                override fun onInputDeviceAdded(deviceId: Int) = Keyboard.refresh(this@MainActivity)
+                override fun onInputDeviceRemoved(deviceId: Int) = Keyboard.refresh(this@MainActivity)
+                override fun onInputDeviceChanged(deviceId: Int) = Keyboard.refresh(this@MainActivity)
+            }
+            val usbRx = object : android.content.BroadcastReceiver() {
+                override fun onReceive(c: Context, i: Intent) = Audio.refresh(this@MainActivity)
+            }
+            val usbFilter = android.content.IntentFilter().apply {
+                addAction(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED)
+                addAction(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_DETACHED)
+            }
+            try { am?.registerAudioDeviceCallback(cb, null) } catch (_: Exception) {}
+            try { im?.registerInputDeviceListener(inputCb, null) } catch (_: Exception) {}
+            try { registerReceiver(usbRx, usbFilter, Context.RECEIVER_NOT_EXPORTED) } catch (_: Exception) {}
+            onDispose {
+                try { am?.unregisterAudioDeviceCallback(cb) } catch (_: Exception) {}
+                try { im?.unregisterInputDeviceListener(inputCb) } catch (_: Exception) {}
+                try { unregisterReceiver(usbRx) } catch (_: Exception) {}
+            }
+        }
+
         LaunchedEffect(Unit) {
             while (true) {
                 flags = Sys.flagsOn(this@MainActivity)
@@ -200,6 +309,7 @@ class MainActivity : ComponentActivity() {
                 monitor = Sys.monitor(this@MainActivity)?.let { d -> "${d.name} · ${d.mode.physicalWidth}×${d.mode.physicalHeight}" }
                 helper = ShellClient.connected
                 running = DeskService.instance != null
+                usbRoutingOff = Audio.usbRoutingDisabled(this@MainActivity)
                 delay(1000)
             }
         }
@@ -207,7 +317,7 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(Adb.pairingPort) { if (Adb.pairingPort > 0) { port = Adb.pairingPort.toString(); showPair = true } }
         LaunchedEffect(Adb.status) { if (Adb.status.startsWith("Not paired")) showPair = true }
 
-        Box(Modifier.fillMaxSize().background(Color(0xFF0D0F12)).systemBarsPadding(), contentAlignment = Alignment.TopCenter) {
+        Box(Modifier.fillMaxSize().background(Color(0xFF0D0F12)).systemBarsPadding().imePadding(), contentAlignment = Alignment.TopCenter) {
             Column(
                 Modifier.widthIn(max = 760.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(22.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -288,13 +398,15 @@ class MainActivity : ComponentActivity() {
                 }
 
                 Card("Wallpaper") {
-                    val previews = remember { Wallpaper.names.indices.map { Wallpaper.render(480, 200, it).asImageBitmap() } }
+                    val previews = remember { Wallpaper.names.indices.map { Wallpaper.renderPreset(480, 200, it).asImageBitmap() } }
+                    val shape = RoundedCornerShape(12.dp)
+                    val photoSelected = wallpaper == -1 && (photoPreview != null || !photoChecked)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Wallpaper.names.forEachIndexed { i, name ->
-                            val sel = wallpaper == i
-                            val shape = RoundedCornerShape(12.dp)
+                            val sel = !photoSelected && (wallpaper == i || (i == 0 && wallpaper !in Wallpaper.names.indices))
                             Column(
                                 Modifier.weight(1f).mouseClick {
+                                    photoError = ""
                                     wallpaper = i
                                     Prefs.wallpaper = i
                                     DeskService.instance?.desk?.decor?.reloadWallpaper()
@@ -310,6 +422,49 @@ class MainActivity : ComponentActivity() {
                                 Label(name, 12.sp, if (sel) C.text else C.dim, if (sel) FontWeight.Medium else FontWeight.Normal)
                             }
                         }
+                    }
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x14FFFFFF)))
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Column(
+                            Modifier.width(140.dp).mouseClick {
+                                if (photoPreview != null && wallpaper != -1) {
+                                    photoError = ""
+                                    wallpaper = -1
+                                    Prefs.wallpaper = -1
+                                    DeskService.instance?.desk?.decor?.reloadWallpaper()
+                                } else {
+                                    launchPhotoPicker()
+                                }
+                            },
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Box(
+                                Modifier.fillMaxWidth().aspectRatio(2.4f).clip(shape).background(C.field)
+                                    .border(2.dp, if (photoSelected) C.accent else C.stroke, shape),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                val preview = photoPreview
+                                if (preview != null) Image(preview, null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
+                                else Label("Your photo", 12.sp, C.dim)
+                            }
+                            if (photoPreview != null) {
+                                Label("Your photo", 12.sp, if (photoSelected) C.text else C.dim, if (photoSelected) FontWeight.Medium else FontWeight.Normal)
+                            }
+                        }
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Label("Use your own picture as the wallpaper", 15.sp, C.text, maxLines = 2)
+                            Pill(
+                                when {
+                                    photoBusy -> "Loading photo…"
+                                    photoPreview != null -> "Choose another photo"
+                                    else -> "Choose a photo"
+                                },
+                            ) { launchPhotoPicker() }
+                        }
+                    }
+                    if (photoError.isNotEmpty()) {
+                        Label(photoError, 13.sp, C.accent, maxLines = 2)
                     }
                 }
 
@@ -327,6 +482,238 @@ class MainActivity : ComponentActivity() {
                     Label("Larger sizes make text and controls bigger in every app on the monitor. Needs the window helper.", 13.sp, C.dim, maxLines = 3)
                 }
 
+                Card("Sound") {
+                    Label("Media output", 15.sp, C.text)
+                    val outputs = Audio.outputs
+                    if (outputs.isNotEmpty()) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            outputs.forEach { dev ->
+                                val tag = if (!dev.label.contains(dev.kind, ignoreCase = true)) "${dev.label} · ${dev.kind}" else dev.label
+                                Pill(tag, accent = dev.active) {
+                                    if (helper && Audio.helperSupported) {
+                                        audioError = ""
+                                        val onDone: (Boolean) -> Unit = { ok -> if (!ok) audioError = "Could not switch sound output." }
+                                        DeskService.instance?.desk?.selectAudio(dev, onDone) ?: Audio.select(this@MainActivity, dev, onDone)
+                                    }
+                                }
+                            }
+                            if (helper && Audio.helperSupported && Audio.hasPreferred) {
+                                Pill("Auto") {
+                                    audioError = ""
+                                    val onDone: (Boolean) -> Unit = { ok -> if (!ok) audioError = "Could not reset sound output." }
+                                    DeskService.instance?.desk?.resetAudio(onDone) ?: Audio.clear(this@MainActivity, onDone)
+                                }
+                            }
+                        }
+                    } else {
+                        Label("No audio outputs detected yet.", 13.sp, C.dim)
+                    }
+                    if (!helper) {
+                        Label("Start the window helper above to switch where sound plays.", 13.sp, C.dim, maxLines = 2)
+                    } else if (!Audio.helperSupported) {
+                        Label("Restart the window helper to enable sound output switching.", 13.sp, C.accent, maxLines = 2)
+                    } else if (audioError.isNotEmpty()) {
+                        Label(audioError, 13.sp, C.accent, maxLines = 2)
+                    }
+                    if (usbRoutingOff) {
+                        Label("USB audio routing is turned off in Developer options. Replug the USB device after turning it on.", 13.sp, C.accent, maxLines = 3)
+                        Pill("Turn on USB audio", accent = true) {
+                            Audio.enableUsbRouting(this@MainActivity) { usbRoutingOff = Audio.usbRoutingDisabled(this@MainActivity) }
+                        }
+                    }
+                    if (Audio.unregisteredUsb.isNotEmpty()) {
+                        Label(
+                            "Detected over USB (${Audio.unregisteredUsb.joinToString()}), but Android did not register it as an audio output.",
+                            13.sp, C.dim, maxLines = 3,
+                        )
+                    }
+                    Toggle(
+                        "Prefer USB audio while docked",
+                        "Automatically send sound to a USB audio interface or headset instead of the monitor's HDMI audio. Restored when you unplug.",
+                        preferUsbAudio,
+                    ) {
+                        preferUsbAudio = it; Prefs.preferUsbAudio = it
+                        DeskService.instance?.desk?.applyPreferUsbAudio()
+                    }
+                }
+
+                Card("Keyboard") {
+                    Label("External keyboard layout", 15.sp, C.text)
+                    val canPickKbd = helper && Keyboard.helperSupported
+                    val keyboards = Keyboard.keyboards
+                    if (keyboards.isNotEmpty()) {
+                        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            keyboards.forEach { kbd ->
+                                key(kbd.descriptor) {
+                                    val open = canPickKbd && expandedKbd == kbd.descriptor
+                                    val rot by animateFloatAsState(if (open) 180f else 0f, tween(140), label = "kbdRowChev")
+                                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(C.field)) {
+                                        HoverBox(
+                                            Modifier.fillMaxWidth(),
+                                            radius = 12.dp,
+                                            onClick = {
+                                                if (!canPickKbd) return@HoverBox
+                                                expandedKbd = if (open) null else kbd.descriptor
+                                                kbdQuery = ""
+                                                if (!open) Keyboard.refresh(this@MainActivity)
+                                            },
+                                        ) {
+                                            Row(
+                                                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Glyph(Icon.Keyboard, if (kbd.userSelected) C.accent else C.dim, 18.dp)
+                                                Spacer(Modifier.width(12.dp))
+                                                Column(Modifier.weight(1f)) {
+                                                    Label(kbd.label, 14.sp, C.text, FontWeight.Medium)
+                                                    Label(
+                                                        kbd.layoutDisplay,
+                                                        12.sp,
+                                                        if (kbd.userSelected) C.accent else C.dim,
+                                                    )
+                                                }
+                                                if (canPickKbd) {
+                                                    Box(Modifier.graphicsLayer { rotationZ = rot }) { Glyph(Icon.Chevron, C.dim, 16.dp) }
+                                                }
+                                            }
+                                        }
+                                        if (open) {
+                                            KeyboardLayoutPicker(
+                                                keyboard = kbd,
+                                                activeDescriptor = kbd.layoutDescriptor,
+                                                query = kbdQuery,
+                                                onQueryChange = { kbdQuery = it },
+                                                onPick = { opt ->
+                                                    if (opt == null) return@KeyboardLayoutPicker
+                                                    kbdError = ""
+                                                    val onDone: (Boolean) -> Unit = { ok ->
+                                                        if (ok) {
+                                                            expandedKbd = null
+                                                            kbdQuery = ""
+                                                        } else {
+                                                            kbdError = "Could not change keyboard layout."
+                                                        }
+                                                    }
+                                                    DeskService.instance?.desk?.selectKeyboardLayout(kbd, opt, onDone)
+                                                        ?: Keyboard.select(this@MainActivity, kbd, opt, onDone = onDone)
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Label("No external keyboard connected. Plug in a USB or Bluetooth keyboard to change its layout.", 13.sp, C.dim, maxLines = 2)
+                    }
+
+                    val defaultOpen = canPickKbd && expandedKbd == "__default__"
+                    val defaultRot by animateFloatAsState(if (defaultOpen) 180f else 0f, tween(140), label = "kbdDefChev")
+                    val defaultOpt = Keyboard.findLayout(defaultKbdLayout)
+                    val defaultLabel = defaultOpt?.display
+                        ?: Keyboard.formatDescriptorFallback(defaultKbdLayout).ifEmpty { "System default" }
+                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(C.field)) {
+                        HoverBox(
+                            Modifier.fillMaxWidth(),
+                            radius = 12.dp,
+                            onClick = {
+                                if (!canPickKbd) return@HoverBox
+                                expandedKbd = if (defaultOpen) null else "__default__"
+                                kbdQuery = ""
+                                if (!defaultOpen) Keyboard.refresh(this@MainActivity)
+                            },
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Label("Default for new keyboards", 14.sp, C.text)
+                                    Label(defaultLabel, 12.sp, if (defaultKbdLayout.isNotEmpty()) C.accent else C.dim)
+                                }
+                                if (canPickKbd) {
+                                    Box(Modifier.graphicsLayer { rotationZ = defaultRot }) { Glyph(Icon.Chevron, C.dim, 16.dp) }
+                                }
+                            }
+                        }
+                        if (defaultOpen) {
+                            KeyboardLayoutPicker(
+                                keyboard = null,
+                                activeDescriptor = defaultKbdLayout,
+                                query = kbdQuery,
+                                onQueryChange = { kbdQuery = it },
+                                includeSystemDefault = true,
+                                onPick = { opt ->
+                                    val next = opt?.descriptor.orEmpty()
+                                    defaultKbdLayout = next
+                                    Prefs.defaultKeyboardLayout = next
+                                    if (next.isNotEmpty()) Keyboard.recordRecent(next)
+                                    expandedKbd = null
+                                    kbdQuery = ""
+                                    DeskService.instance?.desk?.applyDefaultKeyboardLayout()
+                                },
+                            )
+                        }
+                    }
+                    Label("Applied automatically to newly connected external keyboards that have no layout set yet.", 13.sp, C.dim, maxLines = 2)
+
+                    if (!helper) {
+                        Label("Start the window helper above to change keyboard layouts.", 13.sp, C.dim, maxLines = 2)
+                    } else if (!Keyboard.helperSupported) {
+                        Label("Restart the window helper to enable keyboard layout switching.", 13.sp, C.accent, maxLines = 2)
+                    } else if (kbdError.isNotEmpty()) {
+                        Label(kbdError, 13.sp, C.accent, maxLines = 2)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Pill("System keyboard settings") { Keyboard.openSystemSettings(this@MainActivity) }
+                    }
+                }
+
+                Card("Mouse") {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Label("Sensitivity", 15.sp, C.text, modifier = Modifier.weight(1f))
+                        Label(
+                            if (mouseSensitivity == Mouse.DEFAULT_SENSITIVITY) "$mouseSensitivity / ${Mouse.MAX_SENSITIVITY} · Default"
+                            else "$mouseSensitivity / ${Mouse.MAX_SENSITIVITY}",
+                            13.sp,
+                            if (mouseSensitivity == Mouse.DEFAULT_SENSITIVITY) C.dim else C.accent,
+                            FontWeight.Medium,
+                        )
+                    }
+                    StepSlider(
+                        value = mouseSensitivity,
+                        min = Mouse.MIN_SENSITIVITY,
+                        max = Mouse.MAX_SENSITIVITY,
+                    ) { next ->
+                        if (next != mouseSensitivity) {
+                            mouseSensitivity = next
+                            Prefs.mouseSensitivity = next
+                            if (!Prefs.hasMouseAcceleration) Prefs.mouseAcceleration = mouseAcceleration
+                            DeskService.instance?.desk?.applyMouse() ?: Mouse.apply()
+                        }
+                    }
+                    Toggle(
+                        "Mouse acceleration",
+                        "Speeds up the pointer for faster movements, like on a desktop computer. Turn off for linear 1:1 tracking and a more direct feel.",
+                        mouseAcceleration,
+                    ) {
+                        mouseAcceleration = it
+                        Prefs.mouseAcceleration = it
+                        if (!Prefs.hasMouseSensitivity) Prefs.mouseSensitivity = mouseSensitivity
+                        DeskService.instance?.desk?.applyMouse() ?: Mouse.apply()
+                    }
+                    Toggle("Keep the mouse on the monitor", "Bind external mice and touchpads to the monitor while it is connected.", autoMouse) {
+                        autoMouse = it; Prefs.autoMouse = it
+                        val target = if (it) DeskService.instance?.desk?.id ?: Sys.monitor(this@MainActivity)?.displayId ?: -1 else -1
+                        ShellClient.request("mouse", target)
+                    }
+                    if (!helper) {
+                        Label("Start the window helper above to apply sensitivity and acceleration changes.", 13.sp, C.dim, maxLines = 2)
+                    } else if (!Mouse.systemAccelerationSupported) {
+                        Label("Disabling mouse acceleration may require Android 16 QPR2 or Android 17.", 13.sp, C.dim, maxLines = 2)
+                    }
+                }
+
                 Card("Phone as touchpad") {
                     Label("Use the phone's screen as a touchpad and keyboard for the monitor when no mouse is attached.", 13.sp, C.dim, maxLines = 3)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -341,20 +728,6 @@ class MainActivity : ComponentActivity() {
                 }
 
                 Card("Look") {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        val shape = RoundedCornerShape(12.dp)
-                        Box(Modifier.width(150.dp).aspectRatio(2.4f).clip(shape).background(C.field).border(2.dp, if (wallpaper == -1) C.accent else C.stroke, shape)
-                            .mouseClick { if (photoPreview != null && wallpaper != -1) { wallpaper = -1; Prefs.wallpaper = -1; DeskService.instance?.desk?.decor?.reloadWallpaper() } else pickPhoto.launch("image/*") },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            if (photoPreview != null) Image(photoPreview, null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
-                            else Label("Your photo", 12.sp, C.dim)
-                        }
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Label("Use your own picture as the wallpaper", 15.sp, C.text, maxLines = 2)
-                            Pill(if (photoPreview != null) "Choose another photo" else "Choose a photo") { pickPhoto.launch("image/*") }
-                        }
-                    }
                     Label("Accent colour", 15.sp, C.text)
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         C.accents.forEach { a ->
@@ -365,7 +738,7 @@ class MainActivity : ComponentActivity() {
                                         accent = a
                                         Prefs.accent = a
                                         C.load()
-                                        DeskService.instance?.desk?.decor?.reloadWallpaper()
+                                        DeskService.instance?.desk?.decor?.reloadAccent()
                                     },
                             )
                         }
@@ -381,15 +754,16 @@ class MainActivity : ComponentActivity() {
                         dockDnd = it; Prefs.dockDnd = it
                         DeskService.instance?.desk?.applyDockDnd()
                     }
+                    Toggle("Suppress phone vibrations", "Turns off phone vibrations while docked and restores your settings when you unplug.", suppressVibration) {
+                        suppressVibration = it; Prefs.suppressVibration = it
+                        DeskService.instance?.desk?.applySuppressVibration()
+                    }
                     Toggle("Show notifications on the monitor", "A card in the top right corner when one arrives, and a list in quick settings.", notifications) {
                         notifications = it; Prefs.notifications = it
                     }
-                    Toggle("Keep the mouse on the monitor", "Bind external mice and touchpads to the monitor while it is connected.", autoMouse) {
-                        autoMouse = it; Prefs.autoMouse = it
-                        ShellClient.request("mouse", if (it) Sys.monitor(this@MainActivity)?.displayId ?: -1 else -1)
-                    }
-                    Toggle("Turn the phone screen off when docked", "The monitor stays on. Press the power button to bring the phone screen back.", panelOff) {
+                    Toggle("Turn the phone screen off when docked", "The monitor stays on. Uses a pure black screen if the panel stays powered on; double-tap the phone or press power to wake.", panelOff) {
                         panelOff = it; Prefs.panelOff = it
+                        DeskService.instance?.desk?.setPanel(!it, userInitiated = true)
                     }
                 }
 
@@ -406,20 +780,21 @@ class MainActivity : ComponentActivity() {
                     Shortcut("Alt + F4", "Close the window")
                 }
 
-                Card("Mouse") {
+                Card("Mouse actions") {
                     Shortcut("Drag title bar", "Move; drag to an edge or corner to snap, to the top to maximize")
                     Shortcut("Double-click title", "Maximize or restore")
                     Shortcut("Drag edges", "Resize")
                     Shortcut("Right-click title", "Window menu with every snap layout")
                     Shortcut("Right-click icon", "Window and pin options")
                     Shortcut("Middle-click icon", "Close the app's windows")
+                    Shortcut("Drag pinned icon", "Reorder pinned apps on the taskbar")
                 }
 
                 Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                     Label("HyperDesk ${BuildConfig.VERSION_NAME}", 12.sp, C.dim, modifier = Modifier.weight(1f))
                     HoverBox(Modifier.height(30.dp), onClick = {
                         try {
-                            startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/${BuildConfig.REPO}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                            startActivity(Intent(Intent.ACTION_VIEW, "https://github.com/${BuildConfig.REPO}".toUri()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                         } catch (_: Exception) {}
                     }) { Label("github.com/${BuildConfig.REPO}", 12.sp, C.dim, modifier = Modifier.padding(horizontal = 8.dp)) }
                 }
@@ -586,7 +961,7 @@ class MainActivity : ComponentActivity() {
                                     Bullet("HyperOS closes apps it thinks are idle. Lock HyperDesk in the recent-apps screen, and set its battery use to “No restrictions”.")
                                     Pill("Open HyperDesk's app settings") {
                                         try {
-                                            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:$packageName")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:$packageName".toUri()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                                         } catch (_: Exception) {}
                                     }
                                 }
@@ -709,6 +1084,69 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
+    private fun StepSlider(value: Int, min: Int, max: Int, onChange: (Int) -> Unit) {
+        val steps = (max - min).coerceAtLeast(1)
+        val clamped = value.coerceIn(min, max)
+        val targetFrac = (clamped - min).toFloat() / steps
+        val shown by animateFloatAsState(targetFrac, tween(90), label = "stepSlider")
+        var width by remember { mutableIntStateOf(1) }
+        val thumbPx = with(androidx.compose.ui.platform.LocalDensity.current) { 9.dp.toPx() }
+        val onPick = androidx.compose.runtime.rememberUpdatedState(onChange)
+        fun pickAt(x: Float) {
+            val span = (width - 2f * thumbPx).coerceAtLeast(1f)
+            val f = ((x - thumbPx) / span).coerceIn(0f, 1f)
+            onPick.value((min + (f * steps).roundToInt()).coerceIn(min, max))
+        }
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Box(
+                Modifier.fillMaxWidth().height(32.dp).onSizeChanged { width = it.width.coerceAtLeast(1) }
+                    .pointerInput(min, max) { detectTapGestures { pickAt(it.x) } }
+                    .pointerInput(min, max) {
+                        detectHorizontalDragGestures(onDragStart = { pickAt(it.x) }) { change, _ -> pickAt(change.position.x) }
+                    },
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
+                    val trackH = 6.dp.toPx()
+                    val startX = thumbPx
+                    val endX = (size.width - thumbPx).coerceAtLeast(startX + 1f)
+                    val span = endX - startX
+                    val cy = size.height / 2f
+                    val fillX = startX + span * shown
+
+                    drawLine(C.active, Offset(startX, cy), Offset(endX, cy), trackH, androidx.compose.ui.graphics.StrokeCap.Round)
+                    if (fillX > startX) {
+                        drawLine(C.accent, Offset(startX, cy), Offset(fillX, cy), trackH, androidx.compose.ui.graphics.StrokeCap.Round)
+                    }
+                    val tickR = 2.dp.toPx()
+                    for (i in 0..steps) {
+                        val tx = startX + span * (i.toFloat() / steps)
+                        val active = i <= clamped - min
+                        drawCircle(if (active) Color(0x66FFFFFF) else Color(0x44FFFFFF), tickR, Offset(tx, cy))
+                    }
+                    drawCircle(Color.White, thumbPx, Offset(fillX, cy))
+                }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                for (v in min..max) {
+                    val sel = v == clamped
+                    Box(
+                        Modifier.width(18.dp).mouseClick { onChange(v) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Label(
+                            v.toString(),
+                            11.sp,
+                            if (sel) C.text else C.dim,
+                            if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
     private fun Code(text: String) {
         SelectionContainer {
             androidx.compose.foundation.text.BasicText(
@@ -716,6 +1154,116 @@ class MainActivity : ComponentActivity() {
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Color(0xFF0B0C0E)).padding(12.dp),
                 TextStyle(color = C.text, fontSize = 12.sp, fontFamily = FontFamily.Monospace),
             )
+        }
+    }
+
+    @Composable
+    private fun KeyboardLayoutPicker(
+        keyboard: ExternalKeyboard?,
+        activeDescriptor: String,
+        query: String,
+        onQueryChange: (String) -> Unit,
+        includeSystemDefault: Boolean = false,
+        onPick: (KeyboardLayoutOption?) -> Unit,
+    ) {
+        Column(
+            Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x14FFFFFF)))
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Color(0xFF0B0C0E))
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Glyph(Icon.Search, C.dim, 14.dp)
+                Spacer(Modifier.width(8.dp))
+                Box(Modifier.weight(1f)) {
+                    if (query.isEmpty()) Label("Search layouts (e.g. German, QWERTZ)", 13.sp, C.dim)
+                    BasicTextField(
+                        query, onQueryChange, Modifier.fillMaxWidth(), singleLine = true,
+                        textStyle = TextStyle(color = C.text, fontSize = 13.sp),
+                        cursorBrush = SolidColor(C.accent),
+                    )
+                }
+                if (query.isNotEmpty()) {
+                    HoverBox(Modifier.height(22.dp), radius = 6.dp, onClick = { onQueryChange("") }) {
+                        Label("Clear", 11.sp, C.dim, modifier = Modifier.padding(horizontal = 6.dp))
+                    }
+                }
+            }
+
+            val (pinned, rest) = Keyboard.orderedLayouts(keyboard, activeDescriptor)
+            val all = pinned + rest
+            val filtered = if (query.isBlank()) null else all.filter { it.matches(query) }
+
+            @Composable
+            fun LayoutRow(label: String, tag: String, selected: Boolean, onClick: () -> Unit) {
+                HoverBox(
+                    Modifier.fillMaxWidth().height(38.dp),
+                    selected = selected,
+                    radius = 9.dp,
+                    onClick = onClick,
+                ) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier.size(7.dp).clip(CircleShape)
+                                .background(if (selected) C.accent else Color.Transparent),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Label(
+                            label, 13.sp,
+                            if (selected) C.text else C.dim,
+                            if (selected) FontWeight.Medium else FontWeight.Normal,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (tag.isNotEmpty() && !label.contains(tag, ignoreCase = true)) {
+                            Label(tag, 11.sp, C.dim)
+                        }
+                    }
+                }
+            }
+
+            Column(
+                Modifier.fillMaxWidth().heightIn(max = 260.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                val showDefault = includeSystemDefault &&
+                    query.trim().lowercase().split(' ').filter { it.isNotEmpty() }.all { it in "system default auto" }
+                if (showDefault) {
+                    LayoutRow("System default", "", activeDescriptor.isEmpty()) { onPick(null) }
+                }
+                if (all.isEmpty()) {
+                    Label(
+                        if (Keyboard.layoutsLoaded) "No keyboard layouts available." else "Loading layouts…",
+                        12.sp, C.dim, modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    )
+                } else if (filtered != null) {
+                    if (filtered.isEmpty() && !showDefault) {
+                        Label("No layouts match \"$query\".", 12.sp, C.dim, modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp))
+                    } else {
+                        filtered.forEach { opt ->
+                            key(opt.descriptor) {
+                                LayoutRow(opt.label, opt.typeTag, opt.descriptor == activeDescriptor) { onPick(opt) }
+                            }
+                        }
+                    }
+                } else {
+                    pinned.forEach { opt ->
+                        key("p:${opt.descriptor}") {
+                            LayoutRow(opt.label, opt.typeTag, opt.descriptor == activeDescriptor) { onPick(opt) }
+                        }
+                    }
+                    if (pinned.isNotEmpty() && rest.isNotEmpty()) {
+                        Box(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp).height(1.dp).background(Color(0x14FFFFFF)))
+                    }
+                    rest.forEach { opt ->
+                        key(opt.descriptor) {
+                            LayoutRow(opt.label, opt.typeTag, opt.descriptor == activeDescriptor) { onPick(opt) }
+                        }
+                    }
+                }
+            }
         }
     }
 
