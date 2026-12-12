@@ -25,7 +25,8 @@ object ShellServer {
     const val SOCKET = "hyperdesk_shell"
     const val VERSION = 1
 
-    private val associated = HashSet<String>()
+    private val associated = HashMap<String, String>()
+    private val unscaledDisplays = HashSet<Int>()
 
     @JvmStatic
     fun main(args: Array<String>) {
@@ -187,6 +188,7 @@ object ShellServer {
         "wmode" -> { wmode(a[1].toInt(), a[2].toInt(), Rect(a[3].toInt(), a[4].toInt(), a[5].toInt(), a[6].toInt())); "" }
         "hide" -> { hide(a[1].toInt(), a[2] == "1"); "" }
         "mouse" -> mouse(a[1].toInt())
+        "mouse_cfg" -> mouseCfg(a[1].toInt(), a[2] == "1", a.getOrNull(3)?.toIntOrNull() ?: -1)
         "panel" -> panel(a[1].toInt())
         "fixnav" -> fixNav()
         "display_release" -> { DesktopDisplay.release(); "" }
@@ -394,14 +396,17 @@ object ShellServer {
         return field(info, "uniqueId") as? String
     }
 
-    /** displayId < 0 removes all associations made by this server. Returns the number of pointer devices bound. */
+    private const val TOUCHPAD_NAME = "HyperDesk Touchpad"
+
+    /** displayId < 0 removes all associations made by this server. Returns the number of external pointer devices bound. */
     private fun mouse(displayId: Int): String {
         val remove = im.javaClass.getMethod("removeUniqueIdAssociationByDescriptor", String::class.java)
         synchronized(associated) {
             if (displayId < 0) {
-                for (d in associated) try { remove.invoke(im, d) } catch (_: Throwable) {}
+                for (d in associated.keys) try { remove.invoke(im, d) } catch (_: Throwable) {}
                 val n = associated.size
                 associated.clear()
+                resetMouseScaling()
                 return n.toString()
             }
             val unique = displayUniqueId(displayId) ?: throw IllegalStateException("no display $displayId")
@@ -410,15 +415,96 @@ object ShellServer {
             var n = 0
             for (id in ids) {
                 val dev = im.javaClass.getMethod("getInputDevice", Int::class.javaPrimitiveType).invoke(im, id) as? InputDevice ?: continue
-                if (!dev.isExternal) continue
+                if (!dev.isExternal || dev.isVirtual || dev.name == TOUCHPAD_NAME) continue
                 val pointer = dev.supportsSource(InputDevice.SOURCE_MOUSE) || dev.supportsSource(InputDevice.SOURCE_TOUCHPAD)
                 if (!pointer) continue
-                add.invoke(im, dev.descriptor, unique)
-                associated.add(dev.descriptor)
+                val prev = associated[dev.descriptor]
+                if (prev != unique) {
+                    if (prev != null) try { remove.invoke(im, dev.descriptor) } catch (_: Throwable) {}
+                    add.invoke(im, dev.descriptor, unique)
+                    associated[dev.descriptor] = unique
+                }
                 n++
             }
             return n.toString()
         }
+    }
+
+    /** Associates only the virtual phone touchpad device with [displayId], without touching external mice. */
+    private fun bindTouchpad(displayId: Int): String? {
+        val unique = displayUniqueId(displayId) ?: throw IllegalStateException("no display $displayId")
+        val add = im.javaClass.getMethod("addUniqueIdAssociationByDescriptor", String::class.java, String::class.java)
+        val remove = im.javaClass.getMethod("removeUniqueIdAssociationByDescriptor", String::class.java)
+        val ids = im.javaClass.getMethod("getInputDeviceIds").invoke(im) as IntArray
+        for (id in ids) {
+            val dev = im.javaClass.getMethod("getInputDevice", Int::class.javaPrimitiveType).invoke(im, id) as? InputDevice ?: continue
+            if (dev.name != TOUCHPAD_NAME) continue
+            try { remove.invoke(im, dev.descriptor) } catch (_: Throwable) {}
+            add.invoke(im, dev.descriptor, unique)
+            return dev.descriptor
+        }
+        return null
+    }
+
+    private fun unbindTouchpad(descriptor: String?) {
+        if (descriptor == null) return
+        try {
+            im.javaClass.getMethod("removeUniqueIdAssociationByDescriptor", String::class.java).invoke(im, descriptor)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private val hasGlobalMouseAccel: Boolean by lazy {
+        if (android.os.Build.VERSION.SDK_INT >= 37) return@lazy true
+        try {
+            val cls = Class.forName("android.hardware.input.InputSettings")
+            cls.methods.any {
+                it.name == "setMouseAccelerationEnabled" ||
+                    it.name == "isMousePointerAccelerationEnabled"
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun setMouseScaling(displayId: Int, enabled: Boolean) {
+        try {
+            val m = im.javaClass.methods.firstOrNull {
+                (it.name == "setMouseScalingEnabled" || it.name == "setMousePointerAccelerationEnabled") &&
+                    it.parameterTypes.contentEquals(arrayOf(Boolean::class.javaPrimitiveType, Int::class.javaPrimitiveType))
+            } ?: return
+            m.invoke(im, enabled, displayId)
+            synchronized(unscaledDisplays) {
+                if (enabled) unscaledDisplays.remove(displayId) else unscaledDisplays.add(displayId)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun resetMouseScaling() {
+        val ids = synchronized(unscaledDisplays) { unscaledDisplays.toList().also { unscaledDisplays.clear() } }
+        for (d in ids) setMouseScaling(d, true)
+    }
+
+    /**
+     * Applies mouse sensitivity ([speed] in -7..+7) and pointer acceleration ([accel]).
+     * Calls `tryPointerSpeed` first for immediate response, then persists both Settings.System keys
+     * which `InputManagerService` observes to reconfigure `InputReader`.
+     */
+    private fun mouseCfg(speed: Int, accel: Boolean, displayId: Int): String {
+        val clamped = speed.coerceIn(-7, 7)
+        try {
+            im.javaClass.getMethod("tryPointerSpeed", Int::class.javaPrimitiveType).invoke(im, clamped)
+        } catch (_: Throwable) {
+        }
+        val accelVal = if (accel) 1 else 0
+        sh("settings put system pointer_speed $clamped; settings put system mouse_pointer_acceleration_enabled $accelVal")
+        // On earlier Android 16 builds without the global system toggle, fall back to per-display scaling if permitted.
+        if (!hasGlobalMouseAccel) {
+            if (accel) resetMouseScaling()
+            else if (displayId > 0) setMouseScaling(displayId, false)
+        }
+        return "ok"
     }
 
     // ---- phone panel power (the monitor keeps running) ----
@@ -616,23 +702,35 @@ object ShellServer {
         const val MOVE = 0; const val SCROLL = 1; const val BUTTON = 2
         private var proc: Process? = null
         private var out: java.io.Writer? = null
+        private var descriptor: String? = null
 
         @Synchronized
         fun start(displayId: Int): String {
-            if (proc?.isAlive != true) {
+            val fresh = proc?.isAlive != true
+            if (fresh) {
                 val p = ProcessBuilder("uinput", "-").redirectErrorStream(true).start()
                 proc = p
                 out = p.outputStream.writer()
                 thread(isDaemon = true) { try { p.inputStream.copyTo(java.io.OutputStream.nullOutputStream()) } catch (_: Throwable) {} }
                 // EV_KEY + EV_REL; left/right/middle buttons; X, Y, horizontal wheel, wheel.
-                write("""{"id":1,"command":"register","name":"HyperDesk Touchpad","vid":6353,"pid":20107,"bus":"usb","configuration":[{"type":100,"data":[1,2]},{"type":101,"data":[272,273,274]},{"type":102,"data":[0,1,6,8]}]}""")
-                Thread.sleep(900)
+                write("""{"id":1,"command":"register","name":"$TOUCHPAD_NAME","vid":6353,"pid":20107,"bus":"usb","configuration":[{"type":100,"data":[1,2]},{"type":101,"data":[272,273,274]},{"type":102,"data":[0,1,6,8]}]}""")
             }
-            return mouse(displayId)
+            val attempts = if (fresh) 15 else 1
+            for (i in 0 until attempts) {
+                val bound = bindTouchpad(displayId)
+                if (bound != null) {
+                    descriptor = bound
+                    return "1"
+                }
+                if (i + 1 < attempts) Thread.sleep(100)
+            }
+            return "0"
         }
 
         @Synchronized
         fun stop() {
+            unbindTouchpad(descriptor)
+            descriptor = null
             try { out?.close() } catch (_: Throwable) {}
             try { proc?.destroy() } catch (_: Throwable) {}
             proc = null

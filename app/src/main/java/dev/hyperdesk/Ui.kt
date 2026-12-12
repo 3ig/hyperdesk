@@ -248,8 +248,9 @@ private fun Modifier.mouseClickImpl(
             val up = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) { waitForUpOrCancellation() }
                 ?: run { timedOut = true; null }
             when {
-                tertiary && onTertiary != null -> onTertiary()
-                (secondary || timedOut) && onSecondary != null -> onSecondary()
+                tertiary -> onTertiary?.invoke()
+                secondary -> onSecondary?.invoke()
+                timedOut -> onSecondary?.invoke()
                 up != null -> onClick(down.uptimeMillis)
             }
         }

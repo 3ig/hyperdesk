@@ -28,6 +28,25 @@ object Prefs {
         get() = sp.getBoolean("autoMouse", true)
         set(v) = sp.edit { putBoolean("autoMouse", v) }
 
+    /** Mouse sensitivity from 1 (slowest) to 10 (fastest); 5 matches Android's default pointer speed (0). */
+    var mouseSensitivity: Int
+        get() = sp.getInt("mouseSensitivity", Mouse.DEFAULT_SENSITIVITY).coerceIn(Mouse.MIN_SENSITIVITY, Mouse.MAX_SENSITIVITY)
+        set(v) = sp.edit { putInt("mouseSensitivity", v.coerceIn(Mouse.MIN_SENSITIVITY, Mouse.MAX_SENSITIVITY)) }
+
+    val hasMouseSensitivity: Boolean
+        get() = sp.contains("mouseSensitivity")
+
+    /** Pointer acceleration for mice (desktop default). */
+    var mouseAcceleration: Boolean
+        get() = sp.getBoolean("mouseAcceleration", true)
+        set(v) = sp.edit { putBoolean("mouseAcceleration", v) }
+
+    val hasMouseAcceleration: Boolean
+        get() = sp.contains("mouseAcceleration")
+
+    val hasMouseSettings: Boolean
+        get() = hasMouseSensitivity || hasMouseAcceleration
+
     /** Force every new window on the monitor to 1:1 scale instead of Xiaomi's shrunken floating window. */
     var fullScale: Boolean
         get() = sp.getBoolean("fullScale", true)

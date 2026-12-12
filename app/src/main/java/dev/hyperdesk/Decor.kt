@@ -88,6 +88,18 @@ class Decor(private val desk: Desk) {
         // The stage is the one window that is always there (the taskbar goes away in full screen), so it keeps the monitor awake.
         val lp = params(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, 0, 0, touchable = false)
         lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        lp.preferMinimalPostProcessing = true
+        // When running directly on the physical monitor (Android 16 without Bridge), prefer its highest refresh rate.
+        if (desk.display.displayId == desk.captureId) {
+            val cur = desk.display.mode
+            desk.display.supportedModes
+                .filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }
+                .maxByOrNull { it.refreshRate }
+                ?.let {
+                    lp.preferredDisplayModeId = it.modeId
+                    lp.preferredRefreshRate = it.refreshRate
+                }
+        }
         wm.addView(s, lp)
         stage = s
     }
@@ -100,6 +112,8 @@ class Decor(private val desk: Desk) {
         handles.clear()
         stage?.let { remove(it) }
         stage = null
+        hoverId = -1
+        hover = -1
     }
 
     fun reloadWallpaper() {
@@ -222,7 +236,12 @@ class Decor(private val desk: Desk) {
             offsets[t.id] = span.first - f.left
         }
         val gone = bars.keys - want.keys
-        for (id in gone) bars.remove(id)?.let(::remove)
+        var hoverCleared = false
+        for (id in gone) {
+            bars.remove(id)?.let(::remove)
+            if (id == hoverId) { hoverId = -1; hover = -1; hoverCleared = true }
+        }
+        if (hoverCleared) pushScene()
         for ((id, r) in want) {
             val f = frame(list.first { it.id == id })
             val existing = bars[id]
@@ -413,7 +432,9 @@ class Decor(private val desk: Desk) {
             val t = (if (e.actionMasked == MotionEvent.ACTION_DOWN) find(taskId) else grabbed) ?: return false
             if (e.actionMasked == MotionEvent.ACTION_DOWN) grabbed = t
             val s = stage ?: return false
-            val slop = ViewConfiguration.get(ctx).scaledTouchSlop
+            val isMouse = e.isFromSource(android.view.InputDevice.SOURCE_MOUSE) ||
+                (e.pointerCount > 0 && e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE)
+            val slop = if (isMouse) dp(3) else ViewConfiguration.get(ctx).scaledTouchSlop
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     if (e.buttonState and MotionEvent.BUTTON_SECONDARY != 0) {
@@ -421,6 +442,12 @@ class Decor(private val desk: Desk) {
                         pressed = 99
                         moved = false
                         desk.showWindowMenu(e.rawX.toInt(), e.rawY.toInt(), t)
+                        return true
+                    }
+                    if (e.buttonState != 0 && e.buttonState and MotionEvent.BUTTON_PRIMARY == 0) {
+                        // Ignore middle-click and side buttons on the title bar.
+                        pressed = 99
+                        moved = false
                         return true
                     }
                     pressed = button(e)
@@ -544,6 +571,7 @@ class Decor(private val desk: Desk) {
             val s = stage ?: return false
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    if (e.buttonState != 0 && e.buttonState and MotionEvent.BUTTON_PRIMARY == 0) return false
                     val t = top() ?: return false
                     grabbed = t
                     id = t.id

@@ -63,13 +63,19 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.layout.aspectRatio
+import kotlin.math.roundToInt
 
 object Sys {
     private val FLAGS = listOf("force_desktop_mode_on_external_displays", "enable_freeform_support", "force_resizable_activities")
@@ -218,6 +224,18 @@ class MainActivity : ComponentActivity() {
         var running by remember { mutableStateOf(DeskService.instance != null) }
         var monitor by remember { mutableStateOf<String?>(null) }
         var autoMouse by remember { mutableStateOf(Prefs.autoMouse) }
+        var mouseSensitivity by remember {
+            mutableIntStateOf(
+                if (Prefs.hasMouseSensitivity) Prefs.mouseSensitivity
+                else Mouse.readSystemSensitivity(this),
+            )
+        }
+        var mouseAcceleration by remember {
+            mutableStateOf(
+                if (Prefs.hasMouseAcceleration) Prefs.mouseAcceleration
+                else Mouse.readSystemAcceleration(this),
+            )
+        }
         var panelOff by remember { mutableStateOf(Prefs.panelOff) }
         var scale by remember { mutableStateOf(Prefs.scale) }
         var accent by remember { mutableStateOf(Prefs.accent) }
@@ -251,6 +269,9 @@ class MainActivity : ComponentActivity() {
             Audio.refresh(this@MainActivity)
             Keyboard.refresh(this@MainActivity)
             usbRoutingOff = Audio.usbRoutingDisabled(this@MainActivity)
+            if (helper && Prefs.hasMouseSettings) {
+                DeskService.instance?.desk?.applyMouse() ?: Mouse.apply()
+            }
         }
         DisposableEffect(Unit) {
             val am = getSystemService(android.media.AudioManager::class.java)
@@ -648,6 +669,51 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                Card("Mouse") {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Label("Sensitivity", 15.sp, C.text, modifier = Modifier.weight(1f))
+                        Label(
+                            if (mouseSensitivity == Mouse.DEFAULT_SENSITIVITY) "$mouseSensitivity / ${Mouse.MAX_SENSITIVITY} · Default"
+                            else "$mouseSensitivity / ${Mouse.MAX_SENSITIVITY}",
+                            13.sp,
+                            if (mouseSensitivity == Mouse.DEFAULT_SENSITIVITY) C.dim else C.accent,
+                            FontWeight.Medium,
+                        )
+                    }
+                    StepSlider(
+                        value = mouseSensitivity,
+                        min = Mouse.MIN_SENSITIVITY,
+                        max = Mouse.MAX_SENSITIVITY,
+                    ) { next ->
+                        if (next != mouseSensitivity) {
+                            mouseSensitivity = next
+                            Prefs.mouseSensitivity = next
+                            if (!Prefs.hasMouseAcceleration) Prefs.mouseAcceleration = mouseAcceleration
+                            DeskService.instance?.desk?.applyMouse() ?: Mouse.apply()
+                        }
+                    }
+                    Toggle(
+                        "Mouse acceleration",
+                        "Speeds up the pointer for faster movements, like on a desktop computer. Turn off for linear 1:1 tracking and a more direct feel.",
+                        mouseAcceleration,
+                    ) {
+                        mouseAcceleration = it
+                        Prefs.mouseAcceleration = it
+                        if (!Prefs.hasMouseSensitivity) Prefs.mouseSensitivity = mouseSensitivity
+                        DeskService.instance?.desk?.applyMouse() ?: Mouse.apply()
+                    }
+                    Toggle("Keep the mouse on the monitor", "Bind external mice and touchpads to the monitor while it is connected.", autoMouse) {
+                        autoMouse = it; Prefs.autoMouse = it
+                        val target = if (it) DeskService.instance?.desk?.id ?: Sys.monitor(this@MainActivity)?.displayId ?: -1 else -1
+                        ShellClient.request("mouse", target)
+                    }
+                    if (!helper) {
+                        Label("Start the window helper above to apply sensitivity and acceleration changes.", 13.sp, C.dim, maxLines = 2)
+                    } else if (!Mouse.systemAccelerationSupported) {
+                        Label("Disabling mouse acceleration may require Android 16 QPR2 or Android 17.", 13.sp, C.dim, maxLines = 2)
+                    }
+                }
+
                 Card("Phone as touchpad") {
                     Label("Use the phone's screen as a touchpad and keyboard for the monitor when no mouse is attached.", 13.sp, C.dim, maxLines = 3)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -695,10 +761,6 @@ class MainActivity : ComponentActivity() {
                     Toggle("Show notifications on the monitor", "A card in the top right corner when one arrives, and a list in quick settings.", notifications) {
                         notifications = it; Prefs.notifications = it
                     }
-                    Toggle("Keep the mouse on the monitor", "Bind external mice and touchpads to the monitor while it is connected.", autoMouse) {
-                        autoMouse = it; Prefs.autoMouse = it
-                        ShellClient.request("mouse", if (it) Sys.monitor(this@MainActivity)?.displayId ?: -1 else -1)
-                    }
                     Toggle("Turn the phone screen off when docked", "The monitor stays on. Uses a pure black screen if the panel stays powered on; double-tap the phone or press power to wake.", panelOff) {
                         panelOff = it; Prefs.panelOff = it
                         DeskService.instance?.desk?.setPanel(!it, userInitiated = true)
@@ -718,7 +780,7 @@ class MainActivity : ComponentActivity() {
                     Shortcut("Alt + F4", "Close the window")
                 }
 
-                Card("Mouse") {
+                Card("Mouse actions") {
                     Shortcut("Drag title bar", "Move; drag to an edge or corner to snap, to the top to maximize")
                     Shortcut("Double-click title", "Maximize or restore")
                     Shortcut("Drag edges", "Resize")
@@ -1017,6 +1079,69 @@ class MainActivity : ComponentActivity() {
             val knob by animateDpAsState(if (value) 20.dp else 2.dp, label = "knob")
             Box(Modifier.size(44.dp, 26.dp).clip(CircleShape).background(if (value) C.accent else C.active)) {
                 Box(Modifier.offset(x = knob, y = 2.dp).size(22.dp).clip(CircleShape).background(Color.White))
+            }
+        }
+    }
+
+    @Composable
+    private fun StepSlider(value: Int, min: Int, max: Int, onChange: (Int) -> Unit) {
+        val steps = (max - min).coerceAtLeast(1)
+        val clamped = value.coerceIn(min, max)
+        val targetFrac = (clamped - min).toFloat() / steps
+        val shown by animateFloatAsState(targetFrac, tween(90), label = "stepSlider")
+        var width by remember { mutableIntStateOf(1) }
+        val thumbPx = with(androidx.compose.ui.platform.LocalDensity.current) { 9.dp.toPx() }
+        val onPick = androidx.compose.runtime.rememberUpdatedState(onChange)
+        fun pickAt(x: Float) {
+            val span = (width - 2f * thumbPx).coerceAtLeast(1f)
+            val f = ((x - thumbPx) / span).coerceIn(0f, 1f)
+            onPick.value((min + (f * steps).roundToInt()).coerceIn(min, max))
+        }
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Box(
+                Modifier.fillMaxWidth().height(32.dp).onSizeChanged { width = it.width.coerceAtLeast(1) }
+                    .pointerInput(min, max) { detectTapGestures { pickAt(it.x) } }
+                    .pointerInput(min, max) {
+                        detectHorizontalDragGestures(onDragStart = { pickAt(it.x) }) { change, _ -> pickAt(change.position.x) }
+                    },
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
+                    val trackH = 6.dp.toPx()
+                    val startX = thumbPx
+                    val endX = (size.width - thumbPx).coerceAtLeast(startX + 1f)
+                    val span = endX - startX
+                    val cy = size.height / 2f
+                    val fillX = startX + span * shown
+
+                    drawLine(C.active, Offset(startX, cy), Offset(endX, cy), trackH, androidx.compose.ui.graphics.StrokeCap.Round)
+                    if (fillX > startX) {
+                        drawLine(C.accent, Offset(startX, cy), Offset(fillX, cy), trackH, androidx.compose.ui.graphics.StrokeCap.Round)
+                    }
+                    val tickR = 2.dp.toPx()
+                    for (i in 0..steps) {
+                        val tx = startX + span * (i.toFloat() / steps)
+                        val active = i <= clamped - min
+                        drawCircle(if (active) Color(0x66FFFFFF) else Color(0x44FFFFFF), tickR, Offset(tx, cy))
+                    }
+                    drawCircle(Color.White, thumbPx, Offset(fillX, cy))
+                }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                for (v in min..max) {
+                    val sel = v == clamped
+                    Box(
+                        Modifier.width(18.dp).mouseClick { onChange(v) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Label(
+                            v.toString(),
+                            11.sp,
+                            if (sel) C.text else C.dim,
+                            if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                        )
+                    }
+                }
             }
         }
     }

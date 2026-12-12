@@ -116,6 +116,11 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
                 "off" -> Vibration.suppress(svc)
                 "on" -> Vibration.restore()
             }
+            "mouse" -> {
+                a.getOrNull(1)?.toIntOrNull()?.let { Prefs.mouseSensitivity = it }
+                a.getOrNull(2)?.let { Prefs.mouseAcceleration = it != "0" && it != "false" }
+                applyMouse()
+            }
         }
     }
 
@@ -260,6 +265,7 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         decor.start()
         showTaskbar()
         bindMice(offerTouchpad = true)
+        if (Prefs.hasMouseSettings) applyMouse()
         if (Prefs.panelOff) setPanel(false)
         ShellClient.request("fixnav")
         ensureNotificationAccess()
@@ -385,8 +391,19 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
     private var keyboardRegistered = false
     private val keyboardTried = HashMap<String, String>()
     private val keyboardSync = Runnable { syncKeyboards() }
+    private val mouseSync = Runnable { bindMice(offerTouchpad = false) }
     private val inputListener = object : android.hardware.input.InputManager.InputDeviceListener {
-        override fun onInputDeviceAdded(deviceId: Int) = scheduleKeyboardSync(350)
+        override fun onInputDeviceAdded(deviceId: Int) {
+            scheduleKeyboardSync(350)
+            if (Prefs.autoMouse) {
+                val dev = android.view.InputDevice.getDevice(deviceId)
+                val isExternalPointer = dev != null && dev.isExternal && !dev.isVirtual &&
+                    dev.name != "HyperDesk Touchpad" &&
+                    (dev.supportsSource(android.view.InputDevice.SOURCE_MOUSE) ||
+                        dev.supportsSource(android.view.InputDevice.SOURCE_TOUCHPAD))
+                if (isExternalPointer) scheduleMouseSync()
+            }
+        }
         override fun onInputDeviceRemoved(deviceId: Int) {
             keyboardTried.clear()
             scheduleKeyboardSync(350)
@@ -407,6 +424,7 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
 
     private fun stopKeyboards() {
         ui.removeCallbacks(keyboardSync)
+        ui.removeCallbacks(mouseSync)
         if (keyboardRegistered) {
             try {
                 svc.getSystemService(android.hardware.input.InputManager::class.java)?.unregisterInputDeviceListener(inputListener)
@@ -415,6 +433,12 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
             keyboardRegistered = false
         }
         keyboardTried.clear()
+    }
+
+    private fun scheduleMouseSync() {
+        if (stopped) return
+        ui.removeCallbacks(mouseSync)
+        ui.postDelayed(mouseSync, 250)
     }
 
     private fun scheduleKeyboardSync(delayMs: Long) {
@@ -478,6 +502,8 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
             }
         }
     }
+
+    fun applyMouse() = Mouse.apply(id)
 
     private var keyboardFor = 0L
 
@@ -584,6 +610,7 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         setMonitorIme(true)
         setSuppressVibration(true)
         bindMice(offerTouchpad = true)
+        if (Prefs.hasMouseSettings) applyMouse()
         if (Prefs.panelOff && !panelManuallyOn) setPanel(false)
         scheduleAudioSync(200)
         scheduleKeyboardSync(250)
